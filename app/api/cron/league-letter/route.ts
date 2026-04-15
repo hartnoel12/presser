@@ -1,0 +1,556 @@
+import { NextResponse } from "next/server";
+import { createServiceRoleClient } from "@/lib/supabase/server";
+import {
+  getLeague,
+  getLeagueRosters,
+  getLeagueUsers,
+  getMatchups,
+  getTransactions,
+  getNFLState,
+  getCachedNFLPlayers,
+  getLeagueChain,
+} from "@/lib/sleeper";
+import type {
+  H2HMeeting,
+  PastSeasonSummary,
+  PastLetter,
+  NextWeekMatchupCtx,
+} from "@/lib/anthropic";
+import {
+  buildTeamSnapshots,
+  buildWeekNarrative,
+  computeStreaks,
+  computeRivalries,
+  summarizeTransactions,
+  detectInjuries,
+  tallyInjuryToll,
+} from "@/lib/league-analytics";
+import {
+  getNFLScoreboard,
+  pickWatchlistGames,
+  rosteredTeamCounts,
+} from "@/lib/espn";
+import { computePlayoffOdds } from "@/lib/playoff-odds";
+import { generateLeagueLetter, type LeagueLetterContext } from "@/lib/anthropic";
+import { sendEmail } from "@/lib/resend";
+import { wrapEmail } from "@/lib/email-template";
+import {
+  buildUnsubscribeUrl,
+  listUnsubscribeHeaders,
+} from "@/lib/unsubscribe";
+import type { League } from "@/types";
+
+export const runtime = "nodejs";
+export const maxDuration = 300;
+
+function authorized(req: Request) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return false;
+  return req.headers.get("authorization") === `Bearer ${secret}`;
+}
+
+async function currentNFLWeek(): Promise<number> {
+  try {
+    const state = await getNFLState();
+    const w = state.display_week ?? state.week ?? state.leg ?? 1;
+    // League letter runs Thursday morning AFTER last week's games.
+    return Math.max(1, w - 1);
+  } catch {
+    const today = new Date();
+    const seasonStart = new Date(Date.UTC(today.getUTCFullYear(), 8, 5));
+    return Math.max(
+      1,
+      Math.min(
+        Math.floor(
+          (today.getTime() - seasonStart.getTime()) /
+            (7 * 24 * 60 * 60 * 1000),
+        ) + 1,
+        18,
+      ),
+    );
+  }
+}
+
+export async function POST(request: Request) {
+  if (!authorized(request)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const supabase = createServiceRoleClient();
+
+  const { data: leagues } = await supabase
+    .from("leagues")
+    .select("*")
+    .eq("league_letter_enabled", true)
+    .eq("type", "fantasy")
+    .eq("is_active", true)
+    .returns<League[]>();
+
+  if (!leagues || leagues.length === 0) {
+    return NextResponse.json({ sent: 0 });
+  }
+
+  const week = await currentNFLWeek();
+  const players = await getCachedNFLPlayers(supabase);
+  let sent = 0;
+
+  for (const l of leagues) {
+    if (!l.sleeper_league_id) continue;
+    try {
+      const [meta, rosters, users, matchups, txns] = await Promise.all([
+        getLeague(l.sleeper_league_id),
+        getLeagueRosters(l.sleeper_league_id),
+        getLeagueUsers(l.sleeper_league_id),
+        getMatchups(l.sleeper_league_id, week),
+        getTransactions(l.sleeper_league_id, week).catch(() => []),
+      ]);
+
+      const snapshots = buildTeamSnapshots(rosters, users);
+      const teamById = new Map(snapshots.map((s) => [s.rosterId, s]));
+      const weekNarrative = buildWeekNarrative(week, matchups, teamById, players);
+      const txSummary = summarizeTransactions(txns, rosters, users, players);
+
+      // Pull last 7 days of player news to attach context to injury flags.
+      const sevenDaysAgo = new Date(
+        Date.now() - 7 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+      const { data: recentNews } = await supabase
+        .from("player_news")
+        .select("player_name, headline")
+        .gte("published_at", sevenDaysAgo);
+      const newsByPlayer: Record<string, string> = {};
+      for (const n of recentNews ?? []) {
+        const key = (n.player_name as string).toLowerCase();
+        if (!newsByPlayer[key]) newsByPlayer[key] = n.headline as string;
+      }
+
+      const injuries = detectInjuries(rosters, users, players, newsByPlayer);
+
+      // Approximate season injury toll from THIS week's starters across all
+      // matchups (Sleeper doesn't keep historical injury status, so we use
+      // currently-injured-and-still-rostered as a proxy summed per starter slot).
+      const weekStarters = matchups.map((m) => ({
+        rosterOwner:
+          rosters.find((r) => r.roster_id === m.roster_id)?.owner_id ?? "",
+        starterIds: m.starters ?? [],
+      }));
+      const injuryToll = tallyInjuryToll(weekStarters, users, players);
+
+      // Compute playoff odds. Assume a 14-week regular season (Sleeper default)
+      // and top-6 with top-2 byes — common league shape. League settings could
+      // override this in a future iteration.
+      const REGULAR_SEASON_WEEKS = 14;
+      const PLAYOFF_SLOTS = 6;
+      const BYE_SLOTS = 2;
+      const weeksRemaining = Math.max(0, REGULAR_SEASON_WEEKS - week);
+      const oddsRaw = computePlayoffOdds({
+        snapshots,
+        weeksRemaining,
+        playoffSlots: PLAYOFF_SLOTS,
+        byeSlots: BYE_SLOTS,
+        iterations: 600,
+      });
+
+      // ESPN watchlist for next week.
+      let nflWatch: Array<{
+        home: string;
+        away: string;
+        kickoff: string;
+        spread?: string;
+      }> = [];
+      try {
+        const games = await getNFLScoreboard(week + 1);
+        const counts = rosteredTeamCounts(rosters, players);
+        nflWatch = pickWatchlistGames(games, counts, 3).map((g) => ({
+          home: g.home.abbr,
+          away: g.away.abbr,
+          kickoff: g.kickoff,
+          spread: g.spread,
+        }));
+      } catch {
+        nflWatch = [];
+      }
+
+      // Store this week's narrative as the rich JSON blob (not just pairs).
+      await supabase.from("league_history").upsert(
+        {
+          league_id: l.id,
+          week,
+          season: meta.season,
+          matchup_data: weekNarrative,
+          standings: snapshots,
+        },
+        { onConflict: "league_id,week,season" },
+      );
+
+      // Backfill any missing prior weeks of the current season so H2H + lore
+      // works even if a commissioner just enabled the League Letter mid-year.
+      for (let w = 1; w < week; w++) {
+        const { data: exists } = await supabase
+          .from("league_history")
+          .select("id")
+          .eq("league_id", l.id)
+          .eq("week", w)
+          .eq("season", meta.season)
+          .maybeSingle();
+        if (exists) continue;
+        try {
+          const mw = await getMatchups(l.sleeper_league_id, w);
+          if (!mw.length) continue;
+          const narr = buildWeekNarrative(w, mw, teamById, players);
+          await supabase.from("league_history").upsert(
+            {
+              league_id: l.id,
+              week: w,
+              season: meta.season,
+              matchup_data: narr,
+              standings: snapshots,
+            },
+            { onConflict: "league_id,week,season" },
+          );
+        } catch {
+          // skip weeks Sleeper doesn't return
+        }
+      }
+
+      // Walk Sleeper's previous_league_id chain to backfill prior seasons.
+      const pastSeasons: PastSeasonSummary[] = [];
+      const chain = await getLeagueChain(l.sleeper_league_id, 6);
+      for (const prior of chain.slice(1)) {
+        try {
+          const [pRosters, pUsers] = await Promise.all([
+            getLeagueRosters(prior.league_id),
+            getLeagueUsers(prior.league_id),
+          ]);
+          const pSnapshots = buildTeamSnapshots(pRosters, pUsers);
+          const pTeamById = new Map(pSnapshots.map((s) => [s.rosterId, s]));
+
+          for (let w = 1; w <= 18; w++) {
+            const { data: exists } = await supabase
+              .from("league_history")
+              .select("id")
+              .eq("league_id", l.id)
+              .eq("week", w)
+              .eq("season", prior.season)
+              .maybeSingle();
+            if (exists) continue;
+            try {
+              const mw = await getMatchups(prior.league_id, w);
+              if (!mw.length) break;
+              const narr = buildWeekNarrative(w, mw, pTeamById, players);
+              if (narr.matchups.length === 0) break;
+              await supabase.from("league_history").upsert(
+                {
+                  league_id: l.id,
+                  week: w,
+                  season: prior.season,
+                  matchup_data: narr,
+                  standings: pSnapshots,
+                },
+                { onConflict: "league_id,week,season" },
+              );
+            } catch {
+              break;
+            }
+          }
+
+          pastSeasons.push({
+            season: prior.season,
+            standings: pSnapshots
+              .sort((a, b) => b.wins - a.wins || b.pointsFor - a.pointsFor)
+              .map((s) => ({
+                manager: s.manager,
+                wins: s.wins,
+                losses: s.losses,
+                pointsFor: s.pointsFor,
+              })),
+          });
+        } catch {
+          // skip unreachable prior seasons
+        }
+      }
+
+      // Pull all historical rows for streaks / rivalries / H2H index.
+      const { data: history } = await supabase
+        .from("league_history")
+        .select("week, season, matchup_data")
+        .eq("league_id", l.id)
+        .order("recorded_at", { ascending: true });
+
+      const weekHistoryForAnalytics = (history ?? []).map((h) => {
+        const md = (h.matchup_data ?? {}) as {
+          matchups?: typeof weekNarrative.matchups;
+        };
+        // Support both the legacy "bare matchups array" shape and the new
+        // full-narrative shape.
+        const matchupsArr = Array.isArray(h.matchup_data)
+          ? (h.matchup_data as typeof weekNarrative.matchups)
+          : (md.matchups ?? []);
+        return {
+          week: h.week as number,
+          matchups: matchupsArr,
+        };
+      });
+
+      const streaks = computeStreaks(snapshots, weekHistoryForAnalytics);
+      const rivalries = computeRivalries(snapshots, weekHistoryForAnalytics);
+
+      // H2H index keyed by sorted manager-name pair, across all seasons.
+      const h2hIndex = new Map<string, H2HMeeting[]>();
+      for (const h of history ?? []) {
+        const md = h.matchup_data as {
+          matchups?: typeof weekNarrative.matchups;
+          benchRegrets?: typeof weekNarrative.benchRegrets;
+        };
+        const ms = Array.isArray(h.matchup_data)
+          ? (h.matchup_data as typeof weekNarrative.matchups)
+          : (md.matchups ?? []);
+        const benchByMgr = new Map<string, number>();
+        for (const br of md.benchRegrets ?? []) {
+          benchByMgr.set(br.manager, br.benchedPoints);
+        }
+        for (const m of ms) {
+          const [a, b] = [m.home.manager, m.away.manager].sort();
+          const key = `${a}|${b}`;
+          if (!h2hIndex.has(key)) h2hIndex.set(key, []);
+          const winner = m.winner === "home" ? m.home : m.away;
+          const loser = m.winner === "home" ? m.away : m.home;
+          const loserBenched = benchByMgr.get(loser.manager);
+          h2hIndex.get(key)!.push({
+            season: h.season as string,
+            week: h.week as number,
+            winner: winner.manager,
+            loser: loser.manager,
+            winnerPoints: winner.points,
+            loserPoints: loser.points,
+            margin: m.margin,
+            loserBenchRegret: loserBenched
+              ? { benchedPoints: loserBenched }
+              : null,
+          });
+        }
+      }
+
+      // Next week's matchups + H2H lookup per pairing.
+      let nextWeekCtx: NextWeekMatchupCtx[] = [];
+      try {
+        const nextMatchups = await getMatchups(l.sleeper_league_id, week + 1);
+        const groups = new Map<number, typeof nextMatchups>();
+        for (const m of nextMatchups) {
+          if (!groups.has(m.matchup_id)) groups.set(m.matchup_id, []);
+          groups.get(m.matchup_id)!.push(m);
+        }
+        const pairs = [...groups.values()].filter((pair) => pair.length === 2);
+        const built: NextWeekMatchupCtx[] = [];
+        for (const [a, b] of pairs) {
+          const aT = teamById.get(a.roster_id);
+          const bT = teamById.get(b.roster_id);
+          if (!aT || !bT) continue;
+          const [mA, mB] = [aT.manager, bT.manager].sort();
+          const h2h = h2hIndex.get(`${mA}|${mB}`) ?? [];
+          const sortedH2H = [...h2h].sort((x, y) =>
+            x.season === y.season
+              ? x.week - y.week
+              : x.season.localeCompare(y.season),
+          );
+          built.push({
+            a: { manager: aT.manager, wins: aT.wins, losses: aT.losses },
+            b: { manager: bT.manager, wins: bT.wins, losses: bT.losses },
+            h2h: sortedH2H,
+            recentLastMeeting: sortedH2H[sortedH2H.length - 1],
+          });
+        }
+        nextWeekCtx = built;
+      } catch {
+        nextWeekCtx = [];
+      }
+
+      // Past League Letters (last 6) for narrative continuity.
+      const { data: pastLettersRaw } = await supabase
+        .from("newsletters")
+        .select("week_number, subject, content_text, created_at")
+        .eq("league_id", l.id)
+        .eq("type", "league_letter")
+        .order("created_at", { ascending: false })
+        .limit(6);
+      const pastLetters: PastLetter[] = (pastLettersRaw ?? []).map((n) => ({
+        week: (n.week_number as number) ?? 0,
+        season: meta.season,
+        subject: n.subject as string,
+        text: (n.content_text as string) ?? "",
+      }));
+
+      const ctx: LeagueLetterContext = {
+        leagueName: l.league_name,
+        season: meta.season,
+        weekNumber: week,
+        tone: (l.league_letter_tone ?? "funny_savage") as LeagueLetterContext["tone"],
+        nicknames: (l.manager_nicknames ?? {}) as Record<string, string>,
+        nextWeek: nextWeekCtx,
+        pastSeasons,
+        pastLetters,
+        teams: snapshots.map((s) => ({
+          manager: s.manager,
+          teamName: s.teamName,
+          wins: s.wins,
+          losses: s.losses,
+          ties: s.ties,
+          pointsFor: s.pointsFor,
+          pointsAgainst: s.pointsAgainst,
+          pointsPerGame: s.pointsPerGame,
+          luck: s.luck,
+        })),
+        week: {
+          matchups: weekNarrative.matchups,
+          byes: weekNarrative.byeRosterIds
+            .map((rid) => teamById.get(rid)?.manager)
+            .filter((m): m is string => !!m),
+          highScorer: weekNarrative.highScorer,
+          lowScorer: weekNarrative.lowScorer,
+          blowout: weekNarrative.blowout,
+          nailbiter: weekNarrative.nailbiter,
+          highScoringLoser: weekNarrative.highScoringLoser,
+          benchRegrets: weekNarrative.benchRegrets.map((b) => ({
+            manager: b.manager,
+            benchedPoints: b.benchedPoints,
+          })),
+        },
+        streaks,
+        rivalries,
+        transactions: {
+          waivers: txSummary.waivers.slice(0, 8),
+          drops: txSummary.drops.slice(0, 6),
+          trades: txSummary.trades,
+          topFaabSpend: txSummary.topFaabSpend,
+        },
+        nflWatch,
+        weeksRemaining,
+        playoffOdds: oddsRaw.map((o) => ({
+          manager: o.manager,
+          seed: o.currentSeed,
+          playoffPct: o.playoffPct,
+          byePct: o.byePct,
+        })),
+        injuries,
+        injuryToll,
+      };
+
+      const result = await generateLeagueLetter(ctx);
+
+      // Send to the league owner (v1). Find all Presser users whose sleeper_user_id is in this league.
+      const ownerIds = rosters.map((r) => r.owner_id);
+      const { data: pressers } = await supabase
+        .from("sleeper_connections")
+        .select("user_id, sleeper_user_id")
+        .in("sleeper_user_id", ownerIds);
+
+      const recipientIds = new Set([l.user_id, ...(pressers?.map((p) => p.user_id) ?? [])]);
+      const { data: profiles } = await supabase
+        .from("profiles")
+        .select("id, email, unsubscribe_token")
+        .in("id", [...recipientIds]);
+
+      // Honor per-type unsubscribe flags.
+      const { data: prefs } = await supabase
+        .from("notification_prefs")
+        .select("user_id, league_letter_email_enabled")
+        .in("user_id", [...recipientIds]);
+      const allowed = new Set(
+        (prefs ?? [])
+          .filter((p) => p.league_letter_email_enabled)
+          .map((p) => p.user_id),
+      );
+
+      const appUrl =
+        process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
+
+      let canonicalShareToken: string | null = null;
+
+      for (const p of profiles ?? []) {
+        if (!p.email) continue;
+        if (!allowed.has(p.id)) continue;
+
+        const { data: inserted } = await supabase
+          .from("newsletters")
+          .insert({
+            user_id: p.id,
+            league_id: l.id,
+            type: "league_letter",
+            subject: result.subject,
+            content_html: result.html,
+            content_text: result.text,
+            week_number: week,
+            sent_at: new Date().toISOString(),
+          })
+          .select("share_token")
+          .single();
+
+        const shareToken = inserted?.share_token as string | undefined;
+        if (!canonicalShareToken && shareToken) canonicalShareToken = shareToken;
+        const shareUrl = shareToken ? `${appUrl}/l/${shareToken}` : undefined;
+
+        const unsubscribeUrl = buildUnsubscribeUrl({
+          token: p.unsubscribe_token,
+          kind: "league_letter",
+          tokenType: "user",
+        });
+        const html = wrapEmail({
+          subject: result.subject,
+          bodyHtml: result.html,
+          unsubscribeUrl,
+          shareUrl,
+        });
+        await sendEmail({
+          to: p.email,
+          subject: result.subject,
+          html,
+          text: result.text,
+          headers: listUnsubscribeHeaders(unsubscribeUrl),
+        });
+        sent += 1;
+      }
+
+      // Leaguemate invites (non-Presser users).
+      const { data: invites } = await supabase
+        .from("league_invites")
+        .select("email, invite_token, opted_out")
+        .eq("league_id", l.id);
+
+      const shareUrl = canonicalShareToken
+        ? `${appUrl}/l/${canonicalShareToken}`
+        : undefined;
+
+      for (const inv of invites ?? []) {
+        if (inv.opted_out) continue;
+        const unsubscribeUrl = buildUnsubscribeUrl({
+          token: inv.invite_token,
+          kind: "league_letter",
+          tokenType: "invite",
+        });
+        const preamble = `Shared with you from ${l.league_name}. You're receiving this because your commissioner added you.`;
+        const html = wrapEmail({
+          subject: result.subject,
+          bodyHtml: result.html,
+          unsubscribeUrl,
+          shareUrl,
+          preamble,
+        });
+        await sendEmail({
+          to: inv.email,
+          subject: result.subject,
+          html,
+          text: result.text,
+          headers: listUnsubscribeHeaders(unsubscribeUrl),
+        });
+        sent += 1;
+      }
+    } catch (err) {
+      console.error("league letter error for", l.id, err);
+    }
+  }
+
+  return NextResponse.json({ sent });
+}
+
+export async function GET(request: Request) {
+  return POST(request);
+}
