@@ -55,18 +55,82 @@ export type PulseWeather = {
   notable: boolean;
 };
 
+export type PulseRosterTip =
+  | {
+      kind: "injured_starter";
+      starter: { name: string; position: string | null; team: string | null; injuryStatus?: string | null };
+      replacement?: { name: string; position: string | null; team: string | null; projected: number };
+    }
+  | {
+      kind: "suboptimal_start";
+      starter: { name: string; position: string | null; team: string | null; projected: number };
+      replacement: { name: string; position: string | null; team: string | null; projected: number };
+      deltaProjPts: number;
+    };
+
+/**
+ * Real-team (NFL fan follow) roster entry. NO fantasy fields — just raw
+ * football: recent rushing/receiving/passing lines, role, injury status.
+ * This is what a Patriots fan actually cares about: "Drake Maye went
+ * 24/34 for 287 and a TD last week," not "he's averaging 18.4 PPR."
+ */
+export type RealTeamPlayerLine = {
+  name: string;
+  position: string | null;
+  role?: string; // "QB1", "WR2", etc. (best-effort)
+  recent?: {
+    games: number;
+    rushYds?: number;
+    rushTds?: number;
+    carries?: number;
+    recYds?: number;
+    recTds?: number;
+    receptions?: number;
+    targets?: number;
+    passYds?: number;
+    passTds?: number;
+    ints?: number;
+    note?: string; // natural-language hook, e.g. "287 pass yds / game over 3 games"
+  };
+  injuryStatus?: string; // Out / Doubtful / Questionable / IR / null
+};
+
+export type RealTeamNextGame = {
+  opponent: string; // opponent abbr, e.g. "BUF"
+  homeAway: "home" | "away";
+  kickoff: string; // ISO
+  venue?: string;
+  spread?: string; // "BUF -3.5"
+  overUnder?: number;
+  broadcast?: string;
+  record?: { wins: number; losses: number; ties?: number };
+  opponentRecord?: { wins: number; losses: number; ties?: number };
+};
+
 export type PulseContext = {
   userName: string;
-  sections: Array<{
-    kind: "fantasy" | "real_team";
-    title: string;
-    teamName?: string;
-    record?: string;
-    roster?: PulseRosterEntry[];
-    opponentRoster?: Array<{ name: string; team: string | null }>;
-    news?: Array<{ player: string; headline: string; rawText: string }>;
-    weather?: PulseWeather | null;
-  }>;
+  sections: Array<
+    | {
+        kind: "fantasy";
+        title: string;
+        teamName?: string;
+        record?: string;
+        roster?: PulseRosterEntry[];
+        opponentRoster?: Array<{ name: string; team: string | null }>;
+        news?: Array<{ player: string; headline: string; rawText: string }>;
+        weather?: PulseWeather | null;
+        rosterTips?: PulseRosterTip[];
+      }
+    | {
+        kind: "real_team";
+        title: string;
+        teamName: string; // NFL team abbr
+        keyPlayers?: RealTeamPlayerLine[];
+        nextGame?: RealTeamNextGame | null;
+        news?: Array<{ player: string; headline: string; rawText: string }>;
+        weather?: PulseWeather | null;
+      }
+  >;
 };
 
 export type H2HMeeting = {
@@ -160,6 +224,20 @@ export type LeagueLetterContext = {
     pointsPerGame: number;
     luck: number; // actual W% − expected W% by PPG rank
   }>;
+  // Per-team roster snapshot (skill-position players only). Lets Claude
+  // reference real players in power rankings + previews, especially critical
+  // for preview mode when no starters have been played yet.
+  rosters: Array<{
+    manager: string;
+    // Top N skill-position players on the roster, sorted by market value
+    // (dynasty/keeper) or by recent PPR (redraft). Limit ~12 per team.
+    players: Array<{
+      name: string;
+      position: string | null;
+      team: string | null;
+      value?: number; // 0-100 when market values are available
+    }>;
+  }>;
   week: {
     matchups: Array<{
       home: { manager: string; points: number };
@@ -170,8 +248,20 @@ export type LeagueLetterContext = {
     byes: string[];
     highScorer: { manager: string; points: number } | null;
     lowScorer: { manager: string; points: number } | null;
-    blowout: { home: string; away: string; margin: number } | null;
-    nailbiter: { home: string; away: string; margin: number } | null;
+    blowout: {
+      home: string;
+      away: string;
+      margin: number;
+      winner: string;
+      loser: string;
+    } | null;
+    nailbiter: {
+      home: string;
+      away: string;
+      margin: number;
+      winner: string;
+      loser: string;
+    } | null;
     highScoringLoser: { manager: string; points: number } | null;
     benchRegrets: Array<{ manager: string; benchedPoints: number }>;
   };
@@ -294,21 +384,40 @@ export async function generatePersonalPulse(
 
 CRITICAL — SPECIFICITY:
 - Every claim must come from CONTEXT. Do NOT invent stats, storylines, or players.
-- When roster entries have a \`recentForm.note\` or specific numbers, USE THEM. Example: "Stevenson's averaged 19 touches over the last 3 weeks" — pulled directly from lastN.
-- When an entry has \`opponentDefenseRank\`, cite it when extreme (rank <= 8 = tough matchup, rank >= 24 = juicy). Example: "Kittle draws Washington — 30th vs TE."
-- When \`weather.notable\` is true, surface it; otherwise ignore weather entirely (don't manufacture a weather callout just to have one).
+- When a fantasy section has \`recentForm.note\` or specific numbers, USE THEM. Example: "Stevenson's averaged 19 touches over the last 3 weeks."
+- When a fantasy section has \`opponentDefenseRank\`, cite it when extreme (rank <= 8 = tough, rank >= 24 = juicy).
+- When \`weather.notable\` is true, surface it; otherwise skip the weather beat.
 - When \`news\` has last-24h headlines, name the player + the specific situation (Q/D/IR).
-- A short, numeric sentence beats a long generic one.`;
+- A short, numeric sentence beats a long generic one.
+
+CRITICAL — SECTION TYPE AWARENESS:
+- Sections have a \`kind\` field: "fantasy" or "real_team". They are WRITTEN DIFFERENTLY.
+- "fantasy" sections are about a fantasy league roster: lineup advice, waiver calls, points-allowed matchups, flex decisions. All fantasy vocabulary is fair game.
+- "real_team" sections are about an NFL team the reader roots for. WRITE PURE FOOTBALL. NEVER mention fantasy points, PPR, flex, waivers, starting/sitting, opponent fantasy-points-allowed rank, bench regrets, or any fantasy concept. Focus on the actual football game: matchup, spread, injuries (real football injuries, not "Q for your lineup"), who to watch, storylines, recent raw stat lines (rush yds, rec yds, pass yds, TDs). A Patriots fan reading about Drake Maye wants "went 24/34 for 287 last week" not "18.4 PPR."`;
 
   const user = `Write ${ctx.userName}'s morning briefing.
 
-For each section in CONTEXT, write a ## header (league name or team name) and 3-5 short paragraphs covering, in this order:
+For each section in CONTEXT, use the section's \`kind\` to choose the format:
 
-1. Injury concern — only if the \`news\` array has relevant items. Lead with 🚨 for Out/IR/Doubtful, ✅ for Cleared/Full/Returning.
-2. Weather — only if \`weather\` is present AND \`weather.notable\` is true. Lead with 🌧️. Tie it to a specific starter when possible.
-3. Matchup lean — use \`opponentDefenseRank\` to highlight the 1-2 most lopsided matchups on the roster. Lead with ✅ when in your favor.
-4. Form / story to watch — cite ONE specific \`recentForm.note\` or \`lastN\` number per section. E.g. "Bijan's on 24 touches/game over 3 weeks — trending up."
-5. Action line — "Action:" followed by one clear lineup / waiver call.
+FANTASY SECTION (kind === "fantasy"):
+1. Roster Check — if \`rosterTips\` has entries, LEAD WITH THIS. For each tip:
+   - "injured_starter": name the starter + injury status. If a replacement is given, suggest the swap explicitly ("Swap in [Replacement] (proj X.X)").
+   - "suboptimal_start": "You're starting [Starter] (proj X.X) over [Replacement] (proj Y.Y) — a Z-point swing on the bench." Use the \`deltaProjPts\` field.
+   Use ⚠️ for suboptimal, 🚨 for injured. Be concise — one short line per tip.
+2. Injury concern (beyond lineup) — if \`news\` has items not already surfaced in rosterTips.
+3. Weather — if \`weather.notable\`. Lead 🌧️. Tie to a specific starter.
+4. Matchup lean — use \`opponentDefenseRank\` to highlight 1-2 lopsided matchups.
+5. Form / story to watch — cite a specific \`recentForm.note\` or \`lastN\` number.
+6. Action line — "Action:" followed by one clear lineup/waiver call.
+
+REAL_TEAM SECTION (kind === "real_team"):
+1. Game preview — use \`nextGame\`: opponent, spread, record vs record, home/away, kickoff. Set the stakes in one sentence.
+2. Injury / news — if \`news\` or any \`keyPlayers[].injuryStatus\` is flagged. Lead 🚨 Out/IR/Doubtful, ✅ Cleared. NO "Q for your lineup" framing — pure football.
+3. Weather — if \`weather.notable\` and the game is outdoors. Frame it as a game-script factor ("17mph gusts will shrink the passing tree"), NOT a fantasy concern.
+4. Story to watch — pick ONE compelling player/matchup from \`keyPlayers\` using their \`recent.note\`. E.g., "Maye went 24/34 for 287 last week — Buffalo's secondary, still without Taron Johnson, is where that trend either continues or dies."
+5. DO NOT include any fantasy-points, PPR, flex, waiver, sit/start, or defense-vs-position language in real_team sections. Ever.
+
+## header is the section \`title\`. Do not label sections "Fantasy" or "Real team" — the content speaks for itself.
 
 Style:
 - 350-500 words total across all sections.
@@ -415,11 +524,14 @@ export async function generateLeagueLetter(
 
 CRITICAL RULES:
 - Every specific claim must come from the LEAGUE DATA. Do not invent scores, records, trades, or players. If the data doesn't support a claim, don't make it.
+- NEVER FLIP WINNER/LOSER. For blowout and nailbiter data: use the explicit \`winner\` and \`loser\` fields — do NOT assume "home" won. For recap_matchup blocks: the \`winner: "home" | "away"\` field is authoritative; cross-check before writing "X beat Y" vs "X lost to Y".
 - SPECIFICITY IS THE WHOLE GAME. "Kyle's QB kneeled for -0.1 to lose by 0.3" beats "Kyle had a tough loss."
 - USE H2H HISTORY in previews: "Last meeting (Wk 7 2024) Jake lost by 1.3 and left 34 on his bench."
 - USE PAST LETTERS. Thread callbacks. If you roasted someone, follow up on the pattern.
 - Use real manager names. Nicknames go alongside — the joke is the contrast.
+- When evaluating a team (power rankings, previews, trade context), reference specific players from \`rosters\` by name. "Alex is starting Bijan and Nacua" beats "Alex has good players."
 - Bury the lede if it's funnier. Never open with "Welcome to this week's newsletter."
+- Before games have been played (preview mode or Week 1 with 0-0 records), DO NOT cite \`pointsPerGame\` or \`luck\` — they are 0 / undefined. Use past-season standings instead.
 - Output STRUCTURED JSON only — no markdown, no prose outside the JSON.
 
 TONE: ${tone.description}
@@ -432,7 +544,9 @@ ${BLOCKS_SCHEMA_HINT}`;
       ? `THIS IS THE WEEK 1 SEASON PREVIEW for "${ctx.leagueName}" (${ctx.season}). No games have been played yet this season.
 DO NOT include any recap_matchup blocks (no scores exist).
 DO include: intro, power_rankings (pre-season, based on PAST SEASONS + offseason moves), lore (multi-season callbacks, feuds, the defending champ, payback plots), preview_matchup blocks for every Week 1 pairing in nextWeek (cite h2h from pastSeasons), nfl_watchlist, optionally playoff_race (preseason projection — say so in the note).
-Preseason power rankings: rely on pastSeasonStandings + rivalriesThisSeason + returning champion + new nicknames. 'Luck' is undefined here — don't reference it.`
+Preseason power rankings: rely on \`rosters\` (star-power of each team's top players) + pastSeasonStandings + rivalriesThisSeason + returning champion + new nicknames. 'Luck' and 'pointsPerGame' are undefined here — don't reference them. When listing a team's chances, name their anchor players from \`rosters\` (e.g., "Ryan enters with Bijan, Nacua, and Kittle — the ceiling is championship or bust").
+
+playoff_race in preview: the seed + odds in \`playoffOdds\` are driven by the SAME roster-strength signal as your power rankings, so they MUST line up. If cdsimon is your #1 power ranking, cdsimon should also appear near the top of the playoff_race table. In the \`note\` field, OPEN with an explicit "preseason projection — no games played, this is a roster-based forecast" acknowledgement, and tie the top team's odds back to the roster case (e.g., "cdsimon's #1 ranking translates to the best playoff odds in the league — X% with a Y% shot at the one-seed"). DO NOT let power rankings and playoff seeds contradict each other.`
       : ctx.mode === "final_recap"
         ? `THIS IS THE FINAL SEASON RECAP for "${ctx.leagueName}" (${ctx.season}). The championship game is complete.
 DO include: intro (eulogize the season), recap_matchup for the championship week's games (winner crowned), spotlight (the champion + their defining moment), power_rankings (FINAL standings), lore (season-long narratives + callbacks to earlier past letters), playoff_race ONLY if it's a "final standings" snapshot (note this is the final result).
@@ -476,6 +590,7 @@ ${JSON.stringify(
   {
     season: ctx.season,
     teams: ctx.teams,
+    rosters: ctx.rosters,
     thisWeek: ctx.week,
     injuries: ctx.injuries,
     injuryToll: ctx.injuryToll.filter((t) => t.starterWeeksMissed > 0),

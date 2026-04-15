@@ -93,7 +93,8 @@ export function AddLeagueModal({
     startTransition(async () => {
       try {
         await addFantasyLeague({
-          sleeper_league_id: l.league_id,
+          provider: "sleeper",
+          provider_league_id: l.league_id,
           league_name: l.name,
           season: l.season,
         });

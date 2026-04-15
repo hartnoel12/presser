@@ -20,6 +20,39 @@ export async function updateLeagueToggles(
   } = await supabase.auth.getUser();
   if (!user) throw new Error("Unauthenticated");
 
+  // Plan gate: enabling League Letter is bounded by the plan's leagueLettersMax.
+  // Pro caps at 1 active letter; Commish is unlimited.
+  if (patch.league_letter_enabled === true) {
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("plan_tier")
+      .eq("id", user.id)
+      .single();
+    const plan: PlanTier = (profile?.plan_tier as PlanTier) ?? "free";
+    const limits = PLAN_LIMITS[plan];
+    if (!limits.leagueLetter) {
+      throw new Error(
+        `League Letter is a Pro feature. Upgrade from ${plan} to enable it.`,
+      );
+    }
+    // Count currently-enabled letters excluding this league (so a re-enable
+    // of an already-on league is a no-op).
+    const { count } = await supabase
+      .from("leagues")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", user.id)
+      .eq("league_letter_enabled", true)
+      .neq("id", leagueId);
+    const activeElsewhere = count ?? 0;
+    if (activeElsewhere >= limits.leagueLettersMax) {
+      throw new Error(
+        `Your ${plan} plan allows ${limits.leagueLettersMax} active League Letter${
+          limits.leagueLettersMax === 1 ? "" : "s"
+        }. Upgrade to Commish for unlimited.`,
+      );
+    }
+  }
+
   const { error } = await supabase
     .from("leagues")
     .update(patch)
@@ -80,7 +113,8 @@ export async function removeLeague(leagueId: string) {
 }
 
 export async function addFantasyLeague(input: {
-  sleeper_league_id: string;
+  provider?: "sleeper" | "espn";
+  provider_league_id: string;
   league_name: string;
   season: string;
 }) {
@@ -105,10 +139,14 @@ export async function addFantasyLeague(input: {
     throw new Error(`Upgrade to add more leagues (${plan} limit reached).`);
   }
 
+  const provider = input.provider ?? "sleeper";
   const { error } = await supabase.from("leagues").insert({
     user_id: user.id,
     type: "fantasy",
-    sleeper_league_id: input.sleeper_league_id,
+    provider,
+    provider_league_id: input.provider_league_id,
+    sleeper_league_id:
+      provider === "sleeper" ? input.provider_league_id : null,
     league_name: input.league_name,
     season: input.season,
     personal_pulse_enabled: true,

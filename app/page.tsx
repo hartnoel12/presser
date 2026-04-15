@@ -393,9 +393,20 @@ const PRICING = [
     period: "per month",
     features: [
       "Unlimited leagues",
-      "League Letter weekly",
+      "1 League Letter",
       "Manager nicknames",
       "Email + SMS delivery",
+    ],
+  },
+  {
+    name: "Commish",
+    price: "$29",
+    period: "per month",
+    features: [
+      "Everything in Pro",
+      "Unlimited League Letters",
+      "Run every league you're in",
+      "Priority support",
     ],
   },
 ];
@@ -411,7 +422,7 @@ function Pricing() {
           Simple plans. No ads. No newsroom.
         </h2>
       </div>
-      <div className="grid gap-4 md:grid-cols-3">
+      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
         {PRICING.map((p) => (
           <div
             key={p.name}

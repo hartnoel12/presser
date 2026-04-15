@@ -39,8 +39,7 @@ describe("<AddLeagueModal />", () => {
     mockAddFantasy.mockClear();
     mockAddNfl.mockClear();
     mockSleeperConnections.mockReturnValue(null);
-    // @ts-expect-error - jsdom fetch stub
-    global.fetch = vi.fn(async () => new Response("[]", { status: 200 }));
+    global.fetch = vi.fn(async () => new Response("[]", { status: 200 })) as unknown as typeof global.fetch;
   });
 
   it("is hidden when open=false", () => {

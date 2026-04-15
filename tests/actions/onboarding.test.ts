@@ -72,7 +72,8 @@ describe("saveOnboarding", () => {
     await saveOnboarding({
       fantasyLeagues: [
         {
-          sleeper_league_id: "sl1",
+          provider: "sleeper",
+          provider_league_id: "sl1",
           league_name: "GG",
           season: "2025",
           personal_pulse_enabled: true,
@@ -97,9 +98,18 @@ describe("saveOnboarding", () => {
       (i) => i.table === "leagues",
     );
     expect(leagueInsert).toBeDefined();
-    const rows = leagueInsert!.rows as Array<{ type: string; nfl_team?: string | null; sleeper_league_id?: string | null }>;
+    const rows = leagueInsert!.rows as Array<{
+      type: string;
+      provider?: string;
+      provider_league_id?: string | null;
+      sleeper_league_id?: string | null;
+      nfl_team?: string | null;
+    }>;
     expect(rows).toHaveLength(2);
-    expect(rows.find((r) => r.type === "fantasy")?.sleeper_league_id).toBe("sl1");
+    const fantasy = rows.find((r) => r.type === "fantasy");
+    expect(fantasy?.provider).toBe("sleeper");
+    expect(fantasy?.provider_league_id).toBe("sl1");
+    expect(fantasy?.sleeper_league_id).toBe("sl1");
     expect(rows.find((r) => r.type === "real_team")?.nfl_team).toBe("NE");
   });
 

@@ -3,8 +3,15 @@
 //
 // Usage:
 //   node scripts/dry-run.mjs league-letter [--league=UUID] [--skip-ai]
+//                                          [--nfl-week=N] [--nfl-season-type=regular|post|pre]
+//                                          [--mode=preview|regular|final_recap]
 //   node scripts/dry-run.mjs personal-pulse [--user=UUID] [--skip-ai]
 //   node scripts/dry-run.mjs ingest-news
+//
+// Dry-runs ALWAYS bypass the offseason guard, so you can preview content
+// year-round. Use --nfl-week / --nfl-season-type to simulate a specific
+// moment in the calendar (default: week 2 regular). --mode is a shortcut
+// that sets nfl-week for you: preview→1, regular→2, final_recap→18.
 //
 // Reads CRON_SECRET from .env / .env.local automatically. Saves each rendered
 // HTML body to /tmp/presser-dry-<timestamp>-<n>.html so you can open it in a
@@ -64,8 +71,15 @@ async function main() {
 
   if (!target) {
     console.error(
-      "Usage: node scripts/dry-run.mjs <league-letter|personal-pulse|ingest-news> [--league=UUID|--user=UUID] [--skip-ai]",
+      "Usage: node scripts/dry-run.mjs <league-letter|personal-pulse|ingest-news>",
     );
+    console.error(
+      "  league-letter: [--league=UUID] [--skip-ai] [--mode=preview|regular|final_recap]",
+    );
+    console.error(
+      "                 [--nfl-week=N] [--nfl-season-type=regular|post|pre]",
+    );
+    console.error("  personal-pulse: [--user=UUID] [--skip-ai]");
     exit(1);
   }
 
@@ -81,6 +95,20 @@ async function main() {
     if (target === "personal-pulse" && flags.user) {
       params.set("user_id", flags.user);
     }
+
+    // Mode shortcut: translates into nfl-week for the server's letter-mode
+    // decision (preview=week1, regular=week2, final_recap=week18).
+    if (target === "league-letter" && flags.mode) {
+      const modeMap = { preview: 1, regular: 2, final_recap: 18 };
+      const wk = modeMap[flags.mode];
+      if (wk) {
+        params.set("nfl_week", String(wk));
+        params.set("nfl_season_type", "regular");
+      }
+    }
+    if (flags["nfl-week"]) params.set("nfl_week", flags["nfl-week"]);
+    if (flags["nfl-season-type"])
+      params.set("nfl_season_type", flags["nfl-season-type"]);
   }
 
   const url = `${base}/api/cron/${target}${params.toString() ? "?" + params : ""}`;

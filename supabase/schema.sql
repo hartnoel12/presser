@@ -17,10 +17,13 @@ alter table profiles enable row level security;
 create policy "Users can view own profile" on profiles for select using (auth.uid() = id);
 create policy "Users can update own profile" on profiles for update using (auth.uid() = id);
 
--- Sleeper connections
+-- Sleeper connections — one Sleeper account per Presser user.
+-- The UNIQUE on user_id is what makes app-level upserts with
+-- `onConflict: "user_id"` actually resolve (without it, upsert silently
+-- fails the conflict check and no row lands).
 create table sleeper_connections (
   id uuid primary key default gen_random_uuid(),
-  user_id uuid references profiles(id) on delete cascade not null,
+  user_id uuid references profiles(id) on delete cascade not null unique,
   sleeper_username text not null,
   sleeper_user_id text not null,
   avatar_url text,
@@ -30,11 +33,30 @@ alter table sleeper_connections enable row level security;
 create policy "Users can manage own sleeper connections" on sleeper_connections
   for all using (auth.uid() = user_id);
 
--- Leagues
+-- ESPN connections — SWID + espn_s2 session cookies, required for
+-- private-league access. Secrets: service-role reads only.
+create table espn_connections (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references profiles(id) on delete cascade not null unique,
+  swid text not null,
+  espn_s2 text not null,
+  espn_user_id text,
+  espn_display_name text,
+  connected_at timestamptz not null default now()
+);
+alter table espn_connections enable row level security;
+create policy "Users can manage own espn connections" on espn_connections
+  for all using (auth.uid() = user_id);
+
+-- Leagues. `provider` + `provider_league_id` are the canonical identifiers
+-- for multi-provider support (Sleeper + ESPN). `sleeper_league_id` is
+-- retained as a legacy alias and is populated for provider='sleeper' rows.
 create table leagues (
   id uuid primary key default gen_random_uuid(),
   user_id uuid references profiles(id) on delete cascade not null,
   type text not null check (type in ('fantasy', 'real_team')),
+  provider text not null default 'sleeper' check (provider in ('sleeper', 'espn')),
+  provider_league_id text,
   sleeper_league_id text,
   nfl_team text,
   league_name text not null,
@@ -142,6 +164,21 @@ create policy "Users can view own league history" on league_history
 
 -- Cached NFL player list from Sleeper (refresh daily)
 create table nfl_players_cache (
+  id text primary key,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+-- ESPN player metadata cache (shape-compatible with nfl_players_cache).
+create table espn_players_cache (
+  id text primary key,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+-- Per-week projected points from ESPN's public kona_player_info endpoint.
+-- Keyed `{season}:{week}`. Feeds roster-tips.
+create table projections_cache (
   id text primary key,
   data jsonb not null,
   updated_at timestamptz not null default now()

@@ -4,7 +4,11 @@ import { useEffect, useState, useTransition } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { Masthead } from "@/components/layout/Masthead";
 import { Button } from "@/components/ui/button";
-import { StepOne, type SleeperState } from "@/components/onboarding/StepOne";
+import {
+  StepOne,
+  type SleeperState,
+  type EspnState,
+} from "@/components/onboarding/StepOne";
 import {
   StepTwo,
   type LeagueSelection,
@@ -19,6 +23,7 @@ export default function OnboardingPage() {
   const [followFantasy, setFollowFantasy] = useState(true);
   const [followTeams, setFollowTeams] = useState(false);
   const [sleeper, setSleeper] = useState<SleeperState | null>(null);
+  const [espn, setEspn] = useState<EspnState | null>(null);
   const [selectedTeams, setSelectedTeams] = useState<string[]>([]);
   const [leagues, setLeagues] = useState<LeagueSelection[]>([]);
   const [teamSelections, setTeamSelections] = useState<TeamSelection[]>([]);
@@ -40,7 +45,7 @@ export default function OnboardingPage() {
   }, []);
 
   const canNextFromStep1 =
-    (followFantasy && sleeper !== null) ||
+    (followFantasy && (sleeper !== null || espn !== null)) ||
     (followTeams && selectedTeams.length > 0);
 
   const canNextFromStep2 =
@@ -58,10 +63,19 @@ export default function OnboardingPage() {
                 avatar_url: sleeper.avatar_url,
               }
             : undefined,
+          espn: espn
+            ? {
+                swid: espn.swid,
+                espn_s2: espn.espn_s2,
+                espn_user_id: espn.espn_user_id,
+                espn_display_name: espn.espn_display_name,
+              }
+            : undefined,
           fantasyLeagues: leagues
             .filter((l) => l.selected)
             .map((l) => ({
-              sleeper_league_id: l.sleeper_league_id,
+              provider: l.provider,
+              provider_league_id: l.provider_league_id,
               league_name: l.league_name,
               season: l.season,
               personal_pulse_enabled: l.personal_pulse_enabled,
@@ -110,6 +124,8 @@ export default function OnboardingPage() {
             setFollowTeams={setFollowTeams}
             sleeper={sleeper}
             setSleeper={setSleeper}
+            espn={espn}
+            setEspn={setEspn}
             selectedTeams={selectedTeams}
             setSelectedTeams={setSelectedTeams}
           />
@@ -117,6 +133,7 @@ export default function OnboardingPage() {
         {step === 2 && (
           <StepTwo
             sleeper={sleeper}
+            espn={espn}
             selectedTeams={selectedTeams}
             leagues={leagues}
             setLeagues={setLeagues}

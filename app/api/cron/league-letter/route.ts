@@ -1,16 +1,11 @@
 import { NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import {
-  getLeague,
-  getLeagueRosters,
-  getLeagueUsers,
-  getMatchups,
-  getTransactions,
   getNFLState,
   getCachedNFLPlayers,
-  getLeagueChain,
   getWeeklyStats,
 } from "@/lib/sleeper";
+import { getProviderForLeague } from "@/lib/fantasy";
 import type {
   H2HMeeting,
   PastSeasonSummary,
@@ -80,8 +75,12 @@ export async function POST(request: Request) {
   }
 
   const url = new URL(request.url);
-  const forceOffseason = url.searchParams.get("force") === "1";
   const dryRun = url.searchParams.get("dry") === "1";
+  // Dry-runs implicitly bypass the offseason guard — the whole point of a
+  // dry-run is to preview output, so an offseason "nothing due" result is
+  // never what you want. Explicit `?force=1` still works for live re-runs.
+  const forceOffseason =
+    dryRun || url.searchParams.get("force") === "1";
   const skipAI = url.searchParams.get("skip_ai") === "1";
   const targetLeagueId = url.searchParams.get("league_id");
 
@@ -125,11 +124,30 @@ export async function POST(request: Request) {
       return NextResponse.json({ sent: 0, skipped: true, skipReason });
     }
   } else {
-    // Under ?force=1 skip remote NFL state call — let per-league logic + the
-    // force flag determine behavior. Use display_week=2 as a safe default
-    // (regular-mode recap).
-    nflWeek = Number(url.searchParams.get("nfl_week") ?? 2);
-    nflSeasonType = url.searchParams.get("nfl_season_type") ?? "regular";
+    // Dry-run or force=1 bypasses the guard. Default to whatever the calendar
+    // actually says so a mid-April dry-run produces a PREVIEW letter (Week 1,
+    // regular), not a fake "Week 1 recap" of games that haven't been played.
+    const explicitWeek = url.searchParams.get("nfl_week");
+    const explicitType = url.searchParams.get("nfl_season_type");
+    if (explicitWeek) {
+      nflWeek = Number(explicitWeek);
+      nflSeasonType = explicitType ?? "regular";
+    } else {
+      try {
+        const state = await getNFLState();
+        if (state.season_type === "regular" || state.season_type === "post") {
+          nflWeek = state.display_week ?? state.week ?? state.leg ?? 1;
+          nflSeasonType = state.season_type;
+        } else {
+          // preseason / offseason / unknown → season preview.
+          nflWeek = 1;
+          nflSeasonType = "regular";
+        }
+      } catch {
+        nflWeek = 1;
+        nflSeasonType = "regular";
+      }
+    }
   }
 
   let q = supabase
@@ -150,9 +168,12 @@ export async function POST(request: Request) {
   let sent = 0;
 
   for (const l of leagues) {
-    if (!l.sleeper_league_id) continue;
+    const providerLeagueId = l.provider_league_id ?? l.sleeper_league_id;
+    if (!providerLeagueId) continue;
     try {
-      const leagueMeta = await getLeague(l.sleeper_league_id);
+      const provider = await getProviderForLeague(l, supabase);
+      if (!provider) continue;
+      const leagueMeta = await provider.getLeague(providerLeagueId);
       const mode = decideLetterMode(nflWeek, nflSeasonType, leagueMeta);
       if (mode === "skip") {
         await supabase.from("cron_errors").insert({
@@ -170,16 +191,23 @@ export async function POST(request: Request) {
       const fetchMatchups = mode === "preview";
 
       const [rosters, users, matchups, txns] = await Promise.all([
-        getLeagueRosters(l.sleeper_league_id),
-        getLeagueUsers(l.sleeper_league_id),
+        provider.getLeagueRosters(providerLeagueId),
+        provider.getLeagueUsers(providerLeagueId),
         fetchMatchups
           ? Promise.resolve([])
-          : getMatchups(l.sleeper_league_id, recapWeek).catch(() => []),
+          : provider.getMatchups(providerLeagueId, recapWeek).catch(() => []),
         fetchMatchups
           ? Promise.resolve([])
-          : getTransactions(l.sleeper_league_id, recapWeek).catch(() => []),
+          : provider.getTransactions(providerLeagueId, recapWeek).catch(() => []),
       ]);
       const meta = leagueMeta;
+      // ESPN provider embeds player metadata in roster responses — merge it
+      // into the shared player lookup so downstream analytics can resolve
+      // espn:<id> keys.
+      if (provider.getProviderPlayers) {
+        const extra = await provider.getProviderPlayers();
+        Object.assign(players, extra);
+      }
 
       const snapshots = buildTeamSnapshots(rosters, users);
       const teamById = new Map(snapshots.map((s) => [s.rosterId, s]));
@@ -219,26 +247,25 @@ export async function POST(request: Request) {
         }
       }
 
-      // For dynasty / keeper leagues, pull FantasyCalc market values. These
-      // are forward-looking (asset-based) and way more meaningful than
-      // recent PPR for long-term rosters. Redraft stays on recent PPR.
+      // Pull FantasyCalc market values for every league format. For dynasty
+      // and keeper the values are forward-looking market scores; for redraft
+      // FantasyCalc has a dedicated redraft mode (isDynasty=false) that's
+      // still a better trade-valuation signal than raw recent PPR.
       // Full league-shape snapshot — drives FantasyCalc params AND surfaces
       // to the prompt so Claude can reason about superflex / TEP / PPR.
       const vf = deriveValueFormat(meta);
 
       let marketValuesByPlayer: Record<string, number> | undefined;
-      if (leagueFormat === "dynasty" || leagueFormat === "keeper") {
-        try {
-          const fc = await getFantasyCalcValues({
-            isDynasty: vf.isDynasty,
-            numQbs: vf.numQbs,
-            numTeams: vf.numTeams,
-            ppr: vf.ppr,
-          });
-          marketValuesByPlayer = buildValueLookup(fc, players);
-        } catch (err) {
-          console.error("FantasyCalc fetch failed for", l.id, err);
-        }
+      try {
+        const fc = await getFantasyCalcValues({
+          isDynasty: vf.isDynasty,
+          numQbs: vf.numQbs,
+          numTeams: vf.numTeams,
+          ppr: vf.ppr,
+        });
+        marketValuesByPlayer = buildValueLookup(fc, players);
+      } catch (err) {
+        console.error("FantasyCalc fetch failed for", l.id, err);
       }
 
       const txSummary = summarizeTransactions(
@@ -283,12 +310,35 @@ export async function POST(request: Request) {
       const PLAYOFF_SLOTS = 6;
       const BYE_SLOTS = 2;
       const weeksRemaining = Math.max(0, REGULAR_SEASON_WEEKS - week);
+
+      // In preview mode, seed & bias the simulator with roster strength so
+      // playoff odds line up with power rankings (both driven by roster
+      // value + past-season). Without this, preseason odds seed teams in
+      // arbitrary Sleeper roster order and contradict the narrative.
+      const preseasonStrength: Record<string, number> | undefined =
+        mode === "preview"
+          ? Object.fromEntries(
+              snapshots.map((s) => {
+                const rosterRow = rosters.find(
+                  (r) => r.owner_id === s.ownerId,
+                );
+                const total = (rosterRow?.players ?? [])
+                  .map((pid) => marketValuesByPlayer?.[pid] ?? 0)
+                  .sort((a, b) => b - a)
+                  .slice(0, 10)
+                  .reduce((sum, v) => sum + v, 0);
+                return [s.manager, total];
+              }),
+            )
+          : undefined;
+
       const oddsRaw = computePlayoffOdds({
         snapshots,
         weeksRemaining,
         playoffSlots: PLAYOFF_SLOTS,
         byeSlots: BYE_SLOTS,
         iterations: 600,
+        preseasonStrength,
       });
 
       // ESPN watchlist for next week.
@@ -335,7 +385,7 @@ export async function POST(request: Request) {
           .maybeSingle();
         if (exists) continue;
         try {
-          const mw = await getMatchups(l.sleeper_league_id, w);
+          const mw = await provider.getMatchups(providerLeagueId, w);
           if (!mw.length) continue;
           const narr = buildWeekNarrative(w, mw, teamById, players);
           await supabase.from("league_history").upsert(
@@ -353,14 +403,16 @@ export async function POST(request: Request) {
         }
       }
 
-      // Walk Sleeper's previous_league_id chain to backfill prior seasons.
+      // Walk previous_league_id chain to backfill prior seasons.
+      // Sleeper provides a real multi-year chain; ESPN returns just the
+      // current season, so ESPN leagues cleanly short-circuit to [] here.
       const pastSeasons: PastSeasonSummary[] = [];
-      const chain = await getLeagueChain(l.sleeper_league_id, 6);
+      const chain = await provider.getLeagueChain(providerLeagueId, 6);
       for (const prior of chain.slice(1)) {
         try {
           const [pRosters, pUsers] = await Promise.all([
-            getLeagueRosters(prior.league_id),
-            getLeagueUsers(prior.league_id),
+            provider.getLeagueRosters(prior.league_id),
+            provider.getLeagueUsers(prior.league_id),
           ]);
           const pSnapshots = buildTeamSnapshots(pRosters, pUsers);
           const pTeamById = new Map(pSnapshots.map((s) => [s.rosterId, s]));
@@ -375,7 +427,7 @@ export async function POST(request: Request) {
               .maybeSingle();
             if (exists) continue;
             try {
-              const mw = await getMatchups(prior.league_id, w);
+              const mw = await provider.getMatchups(prior.league_id, w);
               if (!mw.length) break;
               const narr = buildWeekNarrative(w, mw, pTeamById, players);
               if (narr.matchups.length === 0) break;
@@ -474,7 +526,7 @@ export async function POST(request: Request) {
       // Next week's matchups + H2H lookup per pairing.
       let nextWeekCtx: NextWeekMatchupCtx[] = [];
       try {
-        const nextMatchups = await getMatchups(l.sleeper_league_id, week + 1);
+        const nextMatchups = await provider.getMatchups(providerLeagueId, week + 1);
         const groups = new Map<number, typeof nextMatchups>();
         for (const m of nextMatchups) {
           if (!groups.has(m.matchup_id)) groups.set(m.matchup_id, []);
@@ -543,6 +595,45 @@ export async function POST(request: Request) {
           pointsPerGame: s.pointsPerGame,
           luck: s.luck,
         })),
+        rosters: rosters.map((r) => {
+          const ownerId = r.owner_id;
+          const manager =
+            snapshots.find((s) => s.ownerId === ownerId)?.manager ?? "?";
+          const SKILL = new Set(["QB", "RB", "WR", "TE"]);
+          const entries = (r.players ?? [])
+            .map((pid) => {
+              const p = players[pid];
+              if (!p || !SKILL.has(p.position ?? "")) return null;
+              // Score: market value first (dynasty/keeper), else recent PPR.
+              const marketValue = marketValuesByPlayer?.[pid];
+              const recentPpr = tradeValueWeeks.reduce(
+                (acc, w) => acc + (w[pid]?.pts_ppr ?? 0),
+                0,
+              );
+              const sortKey =
+                typeof marketValue === "number" ? marketValue : recentPpr;
+              return {
+                pid,
+                name: p.full_name ?? `${p.first_name} ${p.last_name}`,
+                position: p.position,
+                team: p.team,
+                value: marketValue,
+                _sortKey: sortKey,
+              };
+            })
+            .filter(
+              (x): x is NonNullable<typeof x> => x !== null,
+            )
+            .sort((a, b) => b._sortKey - a._sortKey)
+            .slice(0, 12)
+            .map(({ name, position, team, value }) => ({
+              name,
+              position,
+              team,
+              ...(typeof value === "number" ? { value } : {}),
+            }));
+          return { manager, players: entries };
+        }),
         week: {
           matchups: weekNarrative.matchups,
           byes: weekNarrative.byeRosterIds
@@ -590,14 +681,26 @@ export async function POST(request: Request) {
 
       const result = await generateLeagueLetter(ctx);
 
-      // Send to the league owner (v1). Find all Presser users whose sleeper_user_id is in this league.
-      const ownerIds = rosters.map((r) => r.owner_id);
-      const { data: pressers } = await supabase
-        .from("sleeper_connections")
-        .select("user_id, sleeper_user_id")
-        .in("sleeper_user_id", ownerIds);
+      // Send to the league owner + any other Presser users in the same
+      // league. Each provider indexes owners differently, so dispatch on
+      // league.provider.
+      const ownerIds = rosters.map((r) => r.owner_id).filter(Boolean);
+      let additionalRecipients: string[] = [];
+      if (provider.kind === "sleeper") {
+        const { data: pressers } = await supabase
+          .from("sleeper_connections")
+          .select("user_id, sleeper_user_id")
+          .in("sleeper_user_id", ownerIds);
+        additionalRecipients = pressers?.map((p) => p.user_id as string) ?? [];
+      } else if (provider.kind === "espn") {
+        const { data: pressers } = await supabase
+          .from("espn_connections")
+          .select("user_id, espn_user_id")
+          .in("espn_user_id", ownerIds);
+        additionalRecipients = pressers?.map((p) => p.user_id as string) ?? [];
+      }
 
-      const recipientIds = new Set([l.user_id, ...(pressers?.map((p) => p.user_id) ?? [])]);
+      const recipientIds = new Set([l.user_id, ...additionalRecipients]);
       const { data: profiles } = await supabase
         .from("profiles")
         .select("id, email, unsubscribe_token")

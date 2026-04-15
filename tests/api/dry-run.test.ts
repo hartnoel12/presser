@@ -46,8 +46,11 @@ vi.mock("@/lib/supabase/server", () => ({
     const leaguesRow = {
       id: "L1",
       league_name: "Test League",
+      provider: "sleeper",
+      provider_league_id: "sl1",
       sleeper_league_id: "sl1",
       user_id: "U1",
+      season: "2025",
       league_letter_enabled: true,
       type: "fantasy",
       is_active: true,
@@ -103,6 +106,19 @@ vi.mock("@/lib/supabase/server", () => ({
           return {
             select: () => ({
               in: async () => ({ data: [] }),
+              eq: () => ({
+                maybeSingle: async () => ({ data: { sleeper_user_id: "U1" } }),
+              }),
+            }),
+          };
+        }
+        if (table === "espn_connections") {
+          return {
+            select: () => ({
+              in: async () => ({ data: [] }),
+              eq: () => ({
+                maybeSingle: async () => ({ data: null }),
+              }),
             }),
           };
         }

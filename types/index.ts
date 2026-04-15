@@ -1,5 +1,6 @@
-export type PlanTier = "free" | "starter" | "pro";
+export type PlanTier = "free" | "starter" | "pro" | "commish";
 export type LeagueType = "fantasy" | "real_team";
+export type FantasyProviderKind = "sleeper" | "espn";
 export type NewsletterType = "personal_pulse" | "league_letter";
 export type LeagueLetterTone = "funny_savage" | "analytical_edge" | "pure_chaos";
 
@@ -25,10 +26,22 @@ export type SleeperConnection = {
   connected_at: string;
 };
 
+export type EspnConnection = {
+  id: string;
+  user_id: string;
+  swid: string;
+  espn_s2: string;
+  espn_user_id: string | null;
+  espn_display_name: string | null;
+  connected_at: string;
+};
+
 export type League = {
   id: string;
   user_id: string;
   type: LeagueType;
+  provider: FantasyProviderKind;
+  provider_league_id: string | null;
   sleeper_league_id: string | null;
   nfl_team: string | null;
   league_name: string;
@@ -196,12 +209,19 @@ export type SleeperTransaction = {
 };
 
 export const PLAN_LIMITS = {
-  free: { leagues: 1, sms: false, leagueLetter: false, nicknames: false },
-  starter: { leagues: 3, sms: true, leagueLetter: false, nicknames: false },
-  pro: { leagues: Infinity, sms: true, leagueLetter: true, nicknames: true },
+  free:    { leagues: 1,        sms: false, leagueLetter: false, leagueLettersMax: 0,        nicknames: false },
+  starter: { leagues: 3,        sms: true,  leagueLetter: false, leagueLettersMax: 0,        nicknames: false },
+  pro:     { leagues: Infinity, sms: true,  leagueLetter: true,  leagueLettersMax: 1,        nicknames: true  },
+  commish: { leagues: Infinity, sms: true,  leagueLetter: true,  leagueLettersMax: Infinity, nicknames: true  },
 } as const satisfies Record<
   PlanTier,
-  { leagues: number; sms: boolean; leagueLetter: boolean; nicknames: boolean }
+  {
+    leagues: number;
+    sms: boolean;
+    leagueLetter: boolean;
+    leagueLettersMax: number;
+    nicknames: boolean;
+  }
 >;
 
 export const NFL_TEAMS = [

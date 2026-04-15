@@ -37,6 +37,90 @@ export async function updateUserPassword(password: string) {
   if (error) throw new Error(error.message);
 }
 
+export async function connectSleeperAccount(input: {
+  sleeper_user_id: string;
+  sleeper_username: string;
+  avatar_url: string | null;
+}) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Unauthenticated");
+
+  const { error } = await supabase.from("sleeper_connections").upsert(
+    {
+      user_id: user.id,
+      sleeper_user_id: input.sleeper_user_id,
+      sleeper_username: input.sleeper_username,
+      avatar_url: input.avatar_url,
+    },
+    { onConflict: "user_id" },
+  );
+  if (error) {
+    throw new Error(`Failed to save Sleeper connection: ${error.message}`);
+  }
+  revalidatePath("/settings");
+}
+
+export async function disconnectSleeperAccount() {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Unauthenticated");
+
+  const { error } = await supabase
+    .from("sleeper_connections")
+    .delete()
+    .eq("user_id", user.id);
+  if (error) throw error;
+  revalidatePath("/settings");
+}
+
+export async function connectEspnAccount(input: {
+  swid: string;
+  espn_s2: string;
+  espn_user_id: string;
+  espn_display_name: string | null;
+}) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Unauthenticated");
+
+  const { error } = await supabase.from("espn_connections").upsert(
+    {
+      user_id: user.id,
+      swid: input.swid,
+      espn_s2: input.espn_s2,
+      espn_user_id: input.espn_user_id,
+      espn_display_name: input.espn_display_name,
+    },
+    { onConflict: "user_id" },
+  );
+  if (error) {
+    throw new Error(`Failed to save ESPN connection: ${error.message}`);
+  }
+  revalidatePath("/settings");
+}
+
+export async function disconnectEspnAccount() {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) throw new Error("Unauthenticated");
+
+  const { error } = await supabase
+    .from("espn_connections")
+    .delete()
+    .eq("user_id", user.id);
+  if (error) throw error;
+  revalidatePath("/settings");
+}
+
 export async function deleteAccount() {
   const supabase = await createClient();
   const {

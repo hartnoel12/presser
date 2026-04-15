@@ -22,12 +22,12 @@ import {
 } from "@/app/(dashboard)/dashboard/actions";
 
 function setup(opts: {
-  plan?: "free" | "starter" | "pro";
+  plan?: "free" | "starter" | "pro" | "commish";
   leagueCount?: number;
   user?: { id: string; email?: string } | null;
 }) {
-  const user =
-    "user" in opts ? opts.user : { id: "u1", email: "mike@test.com" };
+  const user: { id: string; email?: string } | null =
+    "user" in opts ? opts.user ?? null : { id: "u1", email: "mike@test.com" };
   const fake = makeFakeSupabase({
     user,
     tables: {
@@ -46,7 +46,7 @@ describe("addFantasyLeague plan-limit enforcement", () => {
     setup({ user: null });
     await expect(
       addFantasyLeague({
-        sleeper_league_id: "s",
+        provider_league_id: "s",
         league_name: "x",
         season: "2025",
       }),
@@ -57,7 +57,7 @@ describe("addFantasyLeague plan-limit enforcement", () => {
     setup({ plan: "free", leagueCount: 1 });
     await expect(
       addFantasyLeague({
-        sleeper_league_id: "s",
+        provider_league_id: "s",
         league_name: "x",
         season: "2025",
       }),
@@ -69,7 +69,7 @@ describe("addFantasyLeague plan-limit enforcement", () => {
     setup({ plan: "starter", leagueCount: 3 });
     await expect(
       addFantasyLeague({
-        sleeper_league_id: "s",
+        provider_league_id: "s",
         league_name: "x",
         season: "2025",
       }),
@@ -79,7 +79,7 @@ describe("addFantasyLeague plan-limit enforcement", () => {
   it("allows pro plan unlimited leagues", async () => {
     setup({ plan: "pro", leagueCount: 99 });
     await addFantasyLeague({
-      sleeper_league_id: "s",
+      provider_league_id: "s",
       league_name: "x",
       season: "2025",
     });
@@ -90,13 +90,15 @@ describe("addFantasyLeague plan-limit enforcement", () => {
   it("inserts league scoped to authenticated user_id", async () => {
     setup({ plan: "pro", leagueCount: 0 });
     await addFantasyLeague({
-      sleeper_league_id: "sl1",
+      provider_league_id: "sl1",
       league_name: "Gridiron",
       season: "2025",
     });
     expect(state.calls!.inserts[0].rows).toMatchObject({
       user_id: "u1",
       type: "fantasy",
+      provider: "sleeper",
+      provider_league_id: "sl1",
       sleeper_league_id: "sl1",
     });
   });
@@ -146,5 +148,38 @@ describe("updateLeagueToggles", () => {
       patch: { personal_pulse_enabled: false },
       where: { id: "l1", user_id: "u1" },
     });
+  });
+
+  it("rejects League Letter enable on free plan", async () => {
+    setup({ plan: "free" });
+    await expect(
+      updateLeagueToggles("l1", { league_letter_enabled: true }),
+    ).rejects.toThrow(/Pro feature/i);
+    expect(state.calls!.updates).toHaveLength(0);
+  });
+
+  it("allows 1 League Letter on Pro (no others active)", async () => {
+    setup({ plan: "pro", leagueCount: 0 });
+    await updateLeagueToggles("l1", { league_letter_enabled: true });
+    expect(state.calls!.updates).toHaveLength(1);
+  });
+
+  it("rejects a 2nd League Letter on Pro", async () => {
+    setup({ plan: "pro", leagueCount: 1 });
+    await expect(
+      updateLeagueToggles("l2", { league_letter_enabled: true }),
+    ).rejects.toThrow(/Commish/i);
+  });
+
+  it("allows unlimited League Letters on Commish", async () => {
+    setup({ plan: "commish", leagueCount: 99 });
+    await updateLeagueToggles("l_new", { league_letter_enabled: true });
+    expect(state.calls!.updates).toHaveLength(1);
+  });
+
+  it("does not hit the gate when turning League Letter OFF", async () => {
+    setup({ plan: "pro", leagueCount: 1 });
+    await updateLeagueToggles("l1", { league_letter_enabled: false });
+    expect(state.calls!.updates).toHaveLength(1);
   });
 });

@@ -2,7 +2,7 @@
 
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
-import type { LeagueLetterTone } from "@/types";
+import type { FantasyProviderKind, LeagueLetterTone } from "@/types";
 
 export type OnboardingPayload = {
   sleeper?: {
@@ -10,8 +10,15 @@ export type OnboardingPayload = {
     sleeper_username: string;
     avatar_url: string | null;
   };
+  espn?: {
+    swid: string;
+    espn_s2: string;
+    espn_user_id: string;
+    espn_display_name: string | null;
+  };
   fantasyLeagues: Array<{
-    sleeper_league_id: string;
+    provider: FantasyProviderKind;
+    provider_league_id: string;
     league_name: string;
     season: string;
     personal_pulse_enabled: boolean;
@@ -40,7 +47,7 @@ export async function saveOnboarding(payload: OnboardingPayload) {
   if (!user) throw new Error("Not authenticated");
 
   if (payload.sleeper) {
-    await supabase.from("sleeper_connections").upsert(
+    const { error } = await supabase.from("sleeper_connections").upsert(
       {
         user_id: user.id,
         sleeper_user_id: payload.sleeper.sleeper_user_id,
@@ -49,6 +56,25 @@ export async function saveOnboarding(payload: OnboardingPayload) {
       },
       { onConflict: "user_id" },
     );
+    if (error) {
+      throw new Error(`Failed to save Sleeper connection: ${error.message}`);
+    }
+  }
+
+  if (payload.espn) {
+    const { error } = await supabase.from("espn_connections").upsert(
+      {
+        user_id: user.id,
+        swid: payload.espn.swid,
+        espn_s2: payload.espn.espn_s2,
+        espn_user_id: payload.espn.espn_user_id,
+        espn_display_name: payload.espn.espn_display_name,
+      },
+      { onConflict: "user_id" },
+    );
+    if (error) {
+      throw new Error(`Failed to save ESPN connection: ${error.message}`);
+    }
   }
 
   const season = new Date().getFullYear().toString();
@@ -56,7 +82,12 @@ export async function saveOnboarding(payload: OnboardingPayload) {
     ...payload.fantasyLeagues.map((l) => ({
       user_id: user.id,
       type: "fantasy" as const,
-      sleeper_league_id: l.sleeper_league_id,
+      provider: l.provider,
+      provider_league_id: l.provider_league_id,
+      // Populate legacy sleeper_league_id for backwards compatibility while
+      // downstream code migrates to provider_league_id.
+      sleeper_league_id:
+        l.provider === "sleeper" ? l.provider_league_id : null,
       nfl_team: null,
       league_name: l.league_name,
       season: l.season || season,
@@ -67,6 +98,8 @@ export async function saveOnboarding(payload: OnboardingPayload) {
     ...payload.nflTeams.map((t) => ({
       user_id: user.id,
       type: "real_team" as const,
+      provider: "sleeper" as const,
+      provider_league_id: null,
       sleeper_league_id: null,
       nfl_team: t.nfl_team,
       league_name: t.league_name,

@@ -16,6 +16,13 @@ export type SleeperState = {
   avatar_url: string | null;
 };
 
+export type EspnState = {
+  swid: string;
+  espn_s2: string;
+  espn_user_id: string;
+  espn_display_name: string | null;
+};
+
 export function StepOne({
   followFantasy,
   setFollowFantasy,
@@ -23,6 +30,8 @@ export function StepOne({
   setFollowTeams,
   sleeper,
   setSleeper,
+  espn,
+  setEspn,
   selectedTeams,
   setSelectedTeams,
 }: {
@@ -32,16 +41,23 @@ export function StepOne({
   setFollowTeams: (v: boolean) => void;
   sleeper: SleeperState | null;
   setSleeper: (v: SleeperState | null) => void;
+  espn: EspnState | null;
+  setEspn: (v: EspnState | null) => void;
   selectedTeams: string[];
   setSelectedTeams: (v: string[]) => void;
 }) {
   const [username, setUsername] = useState(sleeper?.sleeper_username ?? "");
-  const [connecting, setConnecting] = useState(false);
-  const [connectError, setConnectError] = useState<string | null>(null);
+  const [connectingSleeper, setConnectingSleeper] = useState(false);
+  const [sleeperError, setSleeperError] = useState<string | null>(null);
+
+  const [swid, setSwid] = useState("");
+  const [espnS2, setEspnS2] = useState("");
+  const [connectingEspn, setConnectingEspn] = useState(false);
+  const [espnError, setEspnError] = useState<string | null>(null);
 
   async function connectSleeper() {
-    setConnectError(null);
-    setConnecting(true);
+    setSleeperError(null);
+    setConnectingSleeper(true);
     try {
       const res = await fetch("/api/sleeper/connect", {
         method: "POST",
@@ -52,9 +68,33 @@ export function StepOne({
       if (!res.ok) throw new Error(data.error ?? "Failed");
       setSleeper(data);
     } catch (err) {
-      setConnectError(err instanceof Error ? err.message : "Failed");
+      setSleeperError(err instanceof Error ? err.message : "Failed");
     } finally {
-      setConnecting(false);
+      setConnectingSleeper(false);
+    }
+  }
+
+  async function connectEspn() {
+    setEspnError(null);
+    setConnectingEspn(true);
+    try {
+      const res = await fetch("/api/espn/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ swid, espn_s2: espnS2 }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Failed");
+      setEspn({
+        swid: data.swid,
+        espn_s2: data.espn_s2,
+        espn_user_id: data.espn_user_id,
+        espn_display_name: data.espn_display_name,
+      });
+    } catch (err) {
+      setEspnError(err instanceof Error ? err.message : "Failed");
+    } finally {
+      setConnectingEspn(false);
     }
   }
 
@@ -87,7 +127,7 @@ export function StepOne({
             {followFantasy && <Check className="h-4 w-4 text-accent" />}
           </div>
           <p className="text-sm text-muted-foreground">
-            Connect Sleeper for personalized matchup intel.
+            Connect Sleeper or ESPN for personalized matchup intel.
           </p>
         </button>
 
@@ -112,54 +152,105 @@ export function StepOne({
       </div>
 
       {followFantasy && (
-        <div className="border-t border-border pt-6">
-          <Label className="mb-2 block">Sleeper username</Label>
-          {sleeper ? (
-            <div className="flex items-center gap-3 p-3 bg-card border border-border">
-              {sleeper.avatar_url && (
-                <Image
-                  src={sleeper.avatar_url}
-                  alt=""
-                  width={40}
-                  height={40}
-                  className="border border-border"
-                  unoptimized
-                />
-              )}
-              <div className="flex-1">
-                <div className="font-medium text-sm">
-                  {sleeper.display_name}
+        <div className="border-t border-border pt-6 space-y-6">
+          <div>
+            <Label className="mb-2 block">Sleeper username</Label>
+            {sleeper ? (
+              <div className="flex items-center gap-3 p-3 bg-card border border-border">
+                {sleeper.avatar_url && (
+                  <Image
+                    src={sleeper.avatar_url}
+                    alt=""
+                    width={40}
+                    height={40}
+                    className="border border-border"
+                    unoptimized
+                  />
+                )}
+                <div className="flex-1">
+                  <div className="font-medium text-sm">
+                    {sleeper.display_name}
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    @{sleeper.sleeper_username}
+                  </div>
                 </div>
-                <div className="text-xs text-muted-foreground">
-                  @{sleeper.sleeper_username}
-                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSleeper(null)}
+                >
+                  Change
+                </Button>
               </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setSleeper(null)}
-              >
-                Change
-              </Button>
-            </div>
-          ) : (
-            <div className="flex gap-2">
-              <Input
-                placeholder="your_sleeper_name"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-              />
-              <Button
-                onClick={connectSleeper}
-                disabled={!username || connecting}
-              >
-                {connecting ? "…" : "Connect"}
-              </Button>
-            </div>
-          )}
-          {connectError && (
-            <p className="mt-2 text-sm text-destructive">{connectError}</p>
-          )}
+            ) : (
+              <div className="flex gap-2">
+                <Input
+                  placeholder="your_sleeper_name"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                />
+                <Button
+                  onClick={connectSleeper}
+                  disabled={!username || connectingSleeper}
+                >
+                  {connectingSleeper ? "…" : "Connect"}
+                </Button>
+              </div>
+            )}
+            {sleeperError && (
+              <p className="mt-2 text-sm text-destructive">{sleeperError}</p>
+            )}
+          </div>
+
+          <div>
+            <Label className="mb-2 block">ESPN (SWID + espn_s2)</Label>
+            {espn ? (
+              <div className="flex items-center gap-3 p-3 bg-card border border-border">
+                <div className="flex-1">
+                  <div className="font-medium text-sm">
+                    {espn.espn_display_name ?? "ESPN account"}
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    Connected
+                  </div>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setEspn(null)}
+                >
+                  Change
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">
+                  Open DevTools → Application → Cookies on fantasy.espn.com
+                  and paste both values.
+                </p>
+                <Input
+                  placeholder="SWID: {XXXXXXXX-XXXX-…}"
+                  value={swid}
+                  onChange={(e) => setSwid(e.target.value)}
+                />
+                <Input
+                  placeholder="espn_s2: AEB…"
+                  value={espnS2}
+                  onChange={(e) => setEspnS2(e.target.value)}
+                />
+                <Button
+                  onClick={connectEspn}
+                  disabled={!swid || !espnS2 || connectingEspn}
+                >
+                  {connectingEspn ? "…" : "Connect ESPN"}
+                </Button>
+              </div>
+            )}
+            {espnError && (
+              <p className="mt-2 text-sm text-destructive">{espnError}</p>
+            )}
+          </div>
         </div>
       )}
 

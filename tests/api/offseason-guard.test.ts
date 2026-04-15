@@ -154,6 +154,76 @@ describe("League Letter offseason guard", () => {
     const json = await res.json();
     expect(json.skipped).toBeUndefined();
   });
+
+  it("?dry=1 implicitly bypasses the offseason guard", async () => {
+    hoisted.mockNflState.mockResolvedValue({
+      season_type: "off",
+      week: 0,
+      display_week: 0,
+      leg: 0,
+      season: "2026",
+    });
+    const res = await leagueLetterPOST(
+      req("/api/cron/league-letter", "?dry=1"),
+    );
+    const json = await res.json();
+    expect(json.skipped).toBeUndefined();
+    expect(json.dryRun).toBe(true);
+  });
+
+  it("?dry=1 with nfl_week + nfl_season_type overrides let you simulate any week", async () => {
+    hoisted.mockNflState.mockResolvedValue({
+      season_type: "off",
+      week: 0,
+      display_week: 0,
+      leg: 0,
+      season: "2026",
+    });
+    const res = await leagueLetterPOST(
+      req(
+        "/api/cron/league-letter",
+        "?dry=1&nfl_week=18&nfl_season_type=post",
+      ),
+    );
+    const json = await res.json();
+    expect(json.skipped).toBeUndefined();
+    expect(json.dryRun).toBe(true);
+  });
+
+  it("?dry=1 with no nfl_week override defaults to preview mode during offseason", async () => {
+    // Live state says offseason — without an explicit override the cron
+    // should NOT fabricate a Week 1 recap. Default falls back to Week 1
+    // regular, which is preview mode.
+    hoisted.mockNflState.mockResolvedValue({
+      season_type: "off",
+      week: 0,
+      display_week: 0,
+      leg: 0,
+      season: "2026",
+    });
+    const res = await leagueLetterPOST(
+      req("/api/cron/league-letter", "?dry=1"),
+    );
+    const json = await res.json();
+    expect(json.skipped).toBeUndefined();
+    expect(json.dryRun).toBe(true);
+  });
+
+  it("?dry=1 during regular season uses the live week (not the offseason fallback)", async () => {
+    hoisted.mockNflState.mockResolvedValue({
+      season_type: "regular",
+      week: 10,
+      display_week: 10,
+      leg: 10,
+      season: "2026",
+    });
+    const res = await leagueLetterPOST(
+      req("/api/cron/league-letter", "?dry=1"),
+    );
+    const json = await res.json();
+    expect(json.skipped).toBeUndefined();
+    expect(json.dryRun).toBe(true);
+  });
 });
 
 describe("Personal Pulse offseason guard", () => {
@@ -204,5 +274,21 @@ describe("Personal Pulse offseason guard", () => {
     const res = await personalPulsePOST(req("/api/cron/personal-pulse"));
     const json = await res.json();
     expect(json.skipped).toBeUndefined();
+  });
+
+  it("?dry=1 bypasses the offseason guard for Personal Pulse too", async () => {
+    hoisted.mockNflState.mockResolvedValue({
+      season_type: "off",
+      week: 0,
+      display_week: 0,
+      leg: 0,
+      season: "2026",
+    });
+    const res = await personalPulsePOST(
+      req("/api/cron/personal-pulse", "?dry=1"),
+    );
+    const json = await res.json();
+    expect(json.skipped).toBeUndefined();
+    expect(json.dryRun).toBe(true);
   });
 });

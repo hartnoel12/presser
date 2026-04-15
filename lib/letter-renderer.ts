@@ -79,17 +79,24 @@ function renderBlock(b: LetterBlock): string {
     case "power_rankings": {
       const rows = b.rows
         .map((r) => {
-          const luckBadge =
-            r.luck > 0.1
+          // Hide stat pills that haven't been earned yet (preview / Week 1).
+          const hasPpg = typeof r.pointsPerGame === "number" && r.pointsPerGame > 0;
+          const hasLuck = typeof r.luck === "number" && Math.abs(r.luck) > 0.01;
+          const luckBadge = hasLuck
+            ? r.luck > 0.1
               ? `<span style="color:${ACCENT};font-size:10px;letter-spacing:0.1em;text-transform:uppercase;">FRAUD WATCH</span>`
               : r.luck < -0.1
                 ? `<span style="color:${MUTED};font-size:10px;letter-spacing:0.1em;text-transform:uppercase;">UNLUCKY</span>`
-                : "";
+                : ""
+            : "";
+          const statLine = hasPpg
+            ? `${esc(r.record)} · ${fmt(r.pointsPerGame)} ppg`
+            : esc(r.record);
           return `
             <tr>
               <td style="padding:8px 0;border-bottom:1px solid ${BORDER};vertical-align:top;width:36px;font-family:'Playfair Display',Georgia,serif;font-size:22px;font-weight:700;color:${ACCENT};">${r.rank}</td>
               <td style="padding:8px 0;border-bottom:1px solid ${BORDER};vertical-align:top;">
-                <div style="font-size:14px;font-weight:600;color:${FG};">${esc(r.manager)}<span style="color:${MUTED};font-weight:400;font-size:12px;margin-left:8px;">${esc(r.record)} · ${fmt(r.pointsPerGame)} ppg</span> ${luckBadge}</div>
+                <div style="font-size:14px;font-weight:600;color:${FG};">${esc(r.manager)}<span style="color:${MUTED};font-weight:400;font-size:12px;margin-left:8px;">${statLine}</span> ${luckBadge}</div>
                 <div style="font-size:13px;color:${FG};line-height:1.5;margin-top:2px;">${esc(r.note)}</div>
               </td>
             </tr>
@@ -263,7 +270,9 @@ export function renderBlocksToText(blocks: LetterBlock[]): string {
       case "power_rankings":
         for (const r of b.rows) {
           out.push(
-            `${r.rank}. ${r.manager} (${r.record}, ${fmt(r.pointsPerGame)} ppg) — ${r.note}`,
+            r.pointsPerGame > 0
+              ? `${r.rank}. ${r.manager} (${r.record}, ${fmt(r.pointsPerGame)} ppg) — ${r.note}`
+              : `${r.rank}. ${r.manager} (${r.record}) — ${r.note}`,
           );
         }
         break;

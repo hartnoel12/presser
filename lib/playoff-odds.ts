@@ -15,6 +15,15 @@ type SimInput = {
   playoffSlots: number;
   byeSlots?: number;
   iterations?: number;
+  /**
+   * Optional preseason-strength signal, keyed by manager name. When supplied
+   * AND all teams are 0-0 / 0 points (preview mode), it drives both the
+   * seeding tiebreaker and a PPG bias in the simulator, so odds line up
+   * with roster quality instead of arbitrary Sleeper roster order.
+   * In-season (once any team has games played) this input is IGNORED, so
+   * regular-season behavior is unchanged.
+   */
+  preseasonStrength?: Record<string, number>;
 };
 
 // Simple Box-Muller for normal samples. Pure JS, no deps.
@@ -40,16 +49,29 @@ export function computePlayoffOdds({
   playoffSlots,
   byeSlots = 2,
   iterations = 1000,
+  preseasonStrength,
 }: SimInput): PlayoffOdds[] {
   const n = snapshots.length;
+
+  // Is this the preseason (Week 1, nothing played)? Only then does the
+  // preseason strength signal activate — otherwise live W-L/PPG is truth.
+  const isPreseason =
+    n > 0 &&
+    snapshots.every(
+      (s) => (s.wins + s.losses + (s.ties ?? 0)) === 0 && s.pointsFor === 0,
+    );
+  const strengthLookup =
+    isPreseason && preseasonStrength ? preseasonStrength : undefined;
+
   if (n === 0 || weeksRemaining <= 0) {
     return snapshots.map((s, i) => ({
       manager: s.manager,
       currentSeed: i + 1,
       playoffPct:
-        rankSeed(snapshots, s) <= playoffSlots ? 100 : 0,
-      byePct: rankSeed(snapshots, s) <= byeSlots ? 100 : 0,
-      cookedPct: rankSeed(snapshots, s) <= playoffSlots ? 0 : 100,
+        rankSeed(snapshots, s, strengthLookup) <= playoffSlots ? 100 : 0,
+      byePct: rankSeed(snapshots, s, strengthLookup) <= byeSlots ? 100 : 0,
+      cookedPct:
+        rankSeed(snapshots, s, strengthLookup) <= playoffSlots ? 0 : 100,
       projectedFinalRecord: { wins: s.wins, losses: s.losses },
     }));
   }
@@ -60,6 +82,31 @@ export function computePlayoffOdds({
   const variance =
     ppgs.reduce((acc, x) => acc + (x - mean) ** 2, 0) / ppgs.length;
   const leagueStdev = Math.max(Math.sqrt(variance), 8);
+
+  // Preseason PPG bias: blend a league-typical baseline with roster strength.
+  // Only in preseason (else we'd corrupt live W-L driven odds).
+  const strengthVals = strengthLookup
+    ? snapshots.map((s) => strengthLookup[s.manager] ?? 0)
+    : [];
+  const strengthMean = strengthVals.length
+    ? strengthVals.reduce((a, b) => a + b, 0) / strengthVals.length
+    : 0;
+  const strengthStdev = strengthVals.length
+    ? Math.sqrt(
+        strengthVals.reduce((acc, x) => acc + (x - strengthMean) ** 2, 0) /
+          strengthVals.length,
+      )
+    : 0;
+  // Typical NFL fantasy PPG ~110 — sensible baseline for preseason sims.
+  const LEAGUE_TYPICAL_PPG = 110;
+  // Coefficient: how much 1 stdev of roster strength moves PPG.
+  const STRENGTH_PPG_COEF = 8;
+  function baselinePpg(idx: number): number {
+    const s = snapshots[idx];
+    if (!strengthLookup || strengthStdev === 0) return s.pointsPerGame;
+    const z = ((strengthLookup[s.manager] ?? 0) - strengthMean) / strengthStdev;
+    return LEAGUE_TYPICAL_PPG + z * STRENGTH_PPG_COEF;
+  }
 
   type Sim = { idx: number; wins: number; pointsFor: number };
   const playoffCounts = new Array(n).fill(0);
@@ -74,9 +121,9 @@ export function computePlayoffOdds({
     }));
 
     for (let w = 0; w < weeksRemaining; w++) {
-      // Sample scores
+      // Sample scores from baseline PPG (strength-adjusted in preseason).
       const scores = teams.map((t) =>
-        randomNormal(snapshots[t.idx].pointsPerGame, leagueStdev),
+        randomNormal(baselinePpg(t.idx), leagueStdev),
       );
       // Pair by current win count: 1 vs n, 2 vs n-1, etc.
       const order = [...teams.keys()].sort(
@@ -110,7 +157,7 @@ export function computePlayoffOdds({
     const byePct = (100 * byeCounts[idx]) / iterations;
     return {
       manager: s.manager,
-      currentSeed: rankSeed(snapshots, s),
+      currentSeed: rankSeed(snapshots, s, strengthLookup),
       playoffPct: round(playoffPct),
       byePct: round(byePct),
       cookedPct: round(100 - playoffPct),
@@ -129,10 +176,24 @@ export function computePlayoffOdds({
   });
 }
 
-function rankSeed(snapshots: TeamSnapshot[], me: TeamSnapshot): number {
-  const sorted = [...snapshots].sort(
-    (a, b) => b.wins - a.wins || b.pointsFor - a.pointsFor,
-  );
+/**
+ * Rank 1..N. Primary sort by wins desc, then pointsFor desc. In preseason
+ * (all teams tied at 0-0/0), an optional strength lookup breaks the tie —
+ * otherwise input order is preserved (arbitrary but deterministic).
+ */
+function rankSeed(
+  snapshots: TeamSnapshot[],
+  me: TeamSnapshot,
+  strength?: Record<string, number>,
+): number {
+  const sorted = [...snapshots].sort((a, b) => {
+    if (b.wins !== a.wins) return b.wins - a.wins;
+    if (b.pointsFor !== a.pointsFor) return b.pointsFor - a.pointsFor;
+    if (strength) {
+      return (strength[b.manager] ?? 0) - (strength[a.manager] ?? 0);
+    }
+    return 0;
+  });
   return sorted.indexOf(me) + 1;
 }
 

@@ -12,6 +12,8 @@ describe("<StepOne />", () => {
     setFollowTeams: vi.fn(),
     sleeper: null,
     setSleeper: vi.fn(),
+    espn: null,
+    setEspn: vi.fn(),
     selectedTeams: [],
     setSelectedTeams: vi.fn(),
   };
@@ -107,10 +109,9 @@ describe("<StepThree />", () => {
   };
 
   beforeEach(() => {
-    // @ts-expect-error - jsdom fetch stub
     global.fetch = vi.fn(async () =>
       new Response(JSON.stringify({ ok: true }), { status: 200 }),
-    );
+    ) as unknown as typeof global.fetch;
   });
 
   it("disables phone field on free plan", () => {
@@ -132,12 +133,11 @@ describe("<StepThree />", () => {
   });
 
   it("sample send shows error if API fails", async () => {
-    // @ts-expect-error - jsdom fetch stub
     global.fetch = vi.fn(async () =>
       new Response(JSON.stringify({ error: "Email not configured" }), {
         status: 500,
       }),
-    );
+    ) as unknown as typeof global.fetch;
     render(<StepThree {...baseProps} />);
     await userEvent.click(
       screen.getByRole("button", { name: /send me a sample digest/i }),

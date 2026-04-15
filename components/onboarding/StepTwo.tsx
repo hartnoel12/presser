@@ -1,17 +1,17 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Image from "next/image";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import type { SleeperLeague } from "@/types";
-import type { SleeperState } from "./StepOne";
+import type { FantasyProviderKind, SleeperLeague } from "@/types";
+import type { SleeperState, EspnState } from "./StepOne";
 import { NFL_TEAMS } from "@/types";
 
 export type LeagueSelection = {
-  sleeper_league_id: string;
+  provider: FantasyProviderKind;
+  provider_league_id: string;
   league_name: string;
   season: string;
   selected: boolean;
@@ -27,6 +27,7 @@ export type TeamSelection = {
 
 export function StepTwo({
   sleeper,
+  espn,
   selectedTeams,
   leagues,
   setLeagues,
@@ -35,6 +36,7 @@ export function StepTwo({
   planTier,
 }: {
   sleeper: SleeperState | null;
+  espn: EspnState | null;
   selectedTeams: string[];
   leagues: LeagueSelection[];
   setLeagues: (v: LeagueSelection[]) => void;
@@ -61,34 +63,72 @@ export function StepTwo({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTeams.join(",")]);
 
+  const sleeperKey = sleeper?.sleeper_user_id ?? "";
+  const espnKey = espn?.espn_user_id ?? "";
+
   useEffect(() => {
-    if (!sleeper || leagues.length > 0) return;
+    if (!sleeper && !espn) return;
+    if (leagues.length > 0) return;
     setLoading(true);
     setError(null);
     const season = new Date().getFullYear().toString();
-    fetch(
-      `https://api.sleeper.app/v1/user/${sleeper.sleeper_user_id}/leagues/nfl/${season}`,
-    )
-      .then((r) => {
-        if (!r.ok) throw new Error(`Sleeper: ${r.status}`);
-        return r.json() as Promise<SleeperLeague[]>;
-      })
-      .then((data) => {
-        setLeagues(
-          data.map((l, i) => ({
-            sleeper_league_id: l.league_id,
-            league_name: l.name,
-            season: l.season,
-            selected: i === 0,
-            personal_pulse_enabled: true,
-            league_letter_enabled: false,
-          })),
-        );
+
+    const sleeperPromise: Promise<LeagueSelection[]> = sleeper
+      ? fetch(
+          `https://api.sleeper.app/v1/user/${sleeper.sleeper_user_id}/leagues/nfl/${season}`,
+        )
+          .then((r) => {
+            if (!r.ok) throw new Error(`Sleeper: ${r.status}`);
+            return r.json() as Promise<SleeperLeague[]>;
+          })
+          .then((data) =>
+            data.map((l) => ({
+              provider: "sleeper" as const,
+              provider_league_id: l.league_id,
+              league_name: l.name,
+              season: l.season,
+              selected: false,
+              personal_pulse_enabled: true,
+              league_letter_enabled: false,
+            })),
+          )
+      : Promise.resolve([]);
+
+    const espnPromise: Promise<LeagueSelection[]> = espn
+      ? fetch(`/api/espn/leagues`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ season }),
+        })
+          .then((r) => {
+            if (!r.ok) throw new Error(`ESPN: ${r.status}`);
+            return r.json() as Promise<{
+              leagues: Array<{ league_id: string; name: string; season: string }>;
+            }>;
+          })
+          .then(({ leagues: lst }) =>
+            lst.map((l) => ({
+              provider: "espn" as const,
+              provider_league_id: l.league_id,
+              league_name: l.name,
+              season: l.season,
+              selected: false,
+              personal_pulse_enabled: true,
+              league_letter_enabled: false,
+            })),
+          )
+      : Promise.resolve([]);
+
+    Promise.all([sleeperPromise, espnPromise])
+      .then(([s, e]) => {
+        const merged = [...s, ...e];
+        if (merged.length > 0) merged[0].selected = true;
+        setLeagues(merged);
       })
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sleeper?.sleeper_user_id]);
+  }, [sleeperKey, espnKey]);
 
   const leagueLimit = planTier === "free" ? 1 : planTier === "starter" ? 3 : Infinity;
   const leagueLetterAllowed = planTier === "pro";
@@ -116,7 +156,7 @@ export function StepTwo({
         </p>
       </div>
 
-      {sleeper && (
+      {(sleeper || espn) && (
         <div>
           <div className="flex items-center justify-between mb-3">
             <Label>Your leagues</Label>
@@ -138,7 +178,7 @@ export function StepTwo({
               const atLimit = countSelected >= leagueLimit && !l.selected;
               return (
                 <div
-                  key={l.sleeper_league_id}
+                  key={`${l.provider}:${l.provider_league_id}`}
                   className={cn(
                     "p-4 border transition-colors",
                     l.selected
@@ -159,7 +199,8 @@ export function StepTwo({
                     <div className="flex-1">
                       <div className="font-medium text-sm">{l.league_name}</div>
                       <div className="text-xs text-muted-foreground">
-                        Season {l.season}
+                        {l.provider === "espn" ? "ESPN" : "Sleeper"} · Season{" "}
+                        {l.season}
                       </div>
                     </div>
                     {atLimit && (

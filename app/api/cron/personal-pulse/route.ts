@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import {
-  getLeagueRosters,
   getCachedNFLPlayers,
   getNFLState,
   getWeeklyStats,
   type PlayerStatLine,
 } from "@/lib/sleeper";
+import { getProviderForLeague } from "@/lib/fantasy";
 import { getNFLScoreboard } from "@/lib/espn";
 import { teamsPlayingByWeekday, shouldBriefToday } from "@/lib/brief-schedule";
 import {
@@ -20,7 +20,14 @@ import {
   generatePersonalPulse,
   type PulseContext,
   type PulseRosterEntry,
+  type PulseRosterTip,
 } from "@/lib/anthropic";
+import {
+  getWeeklyProjections,
+  mirrorProjectionsToSleeperIds,
+  type WeeklyProjections,
+} from "@/lib/projections";
+import { computeRosterTips } from "@/lib/roster-tips";
 import { sendEmail } from "@/lib/resend";
 import { wrapEmail } from "@/lib/email-template";
 import {
@@ -36,6 +43,20 @@ function authorized(req: Request) {
   const secret = process.env.CRON_SECRET;
   if (!secret) return false;
   return req.headers.get("authorization") === `Bearer ${secret}`;
+}
+
+/** Parse ESPN's "W-L" or "W-L-T" record summary into structured counts. */
+function parseRecord(
+  s: string | undefined,
+): { wins: number; losses: number; ties?: number } | null {
+  if (!s) return null;
+  const m = s.match(/^(\d+)-(\d+)(?:-(\d+))?/);
+  if (!m) return null;
+  return {
+    wins: Number(m[1]),
+    losses: Number(m[2]),
+    ...(m[3] ? { ties: Number(m[3]) } : {}),
+  };
 }
 
 // Convert "HH:mm" in tz → UTC hour for a given date.
@@ -198,7 +219,8 @@ export async function POST(request: Request) {
 
   // Full-offseason guard. Preseason + postseason are still useful (camp
   // news, playoff matchups), but Feb-July is a dead period.
-  const forceOffseason = url.searchParams.get("force") === "1";
+  // Dry-runs implicitly bypass — previewing in offseason is a valid workflow.
+  const forceOffseason = dryRun || url.searchParams.get("force") === "1";
   if (!forceOffseason) {
     try {
       const state = await getNFLState();
@@ -249,9 +271,11 @@ export async function POST(request: Request) {
   let recentStatsByWeek: Array<Record<string, PlayerStatLine>> = [];
   let seasonStatsByWeek: Array<Record<string, PlayerStatLine>> = [];
   let dvp: DefenseVsPositionTable | undefined;
-  let nextWeekOpponents: Record<string, string> = {};
-  let nextWeekGameDates: Record<string, string> = {};
+  const nextWeekOpponents: Record<string, string> = {};
+  const nextWeekGameDates: Record<string, string> = {};
   let currentWeekGames: Awaited<ReturnType<typeof getNFLScoreboard>> = [];
+  let projections: WeeklyProjections | null = null;
+  let projBySleeperId: Record<string, number> = {};
   try {
     const state = await getNFLState();
     const currentWeek = state.display_week ?? state.week ?? 1;
@@ -307,6 +331,16 @@ export async function POST(request: Request) {
       playerPos,
     );
 
+    // Current-week projections (ESPN public). Feeds roster tips for both
+    // Sleeper and ESPN leagues; swallows errors so a projection outage
+    // doesn't nuke the pulse.
+    try {
+      projections = await getWeeklyProjections(supabase, season, currentWeek);
+      projBySleeperId = mirrorProjectionsToSleeperIds(projections, players);
+    } catch (err) {
+      console.error("pulse: projections fetch failed", err);
+    }
+
     // Current week's schedule for opponent + kickoff lookups + game-day filtering.
     currentWeekGames = await getNFLScoreboard(currentWeek).catch(() => []);
     for (const g of currentWeekGames) {
@@ -356,19 +390,42 @@ export async function POST(request: Request) {
       .select("sleeper_user_id")
       .eq("user_id", p.user_id)
       .maybeSingle();
+    const { data: espnConn } = await supabase
+      .from("espn_connections")
+      .select("espn_user_id")
+      .eq("user_id", p.user_id)
+      .maybeSingle();
 
     const sections: PulseContext["sections"] = [];
 
     for (const l of dueLeagues) {
-      if (l.type === "fantasy" && l.sleeper_league_id && sleeperConn) {
+      const providerLeagueId = l.provider_league_id ?? l.sleeper_league_id;
+      const ownerId =
+        l.provider === "espn"
+          ? espnConn?.espn_user_id
+          : sleeperConn?.sleeper_user_id;
+      if (l.type === "fantasy" && providerLeagueId && ownerId) {
         let starterIds: string[] = [];
+        let allPlayerIds: string[] = [];
+        let lineupSlots: string[] = [];
         let record = "";
+        let leagueProvider: "sleeper" | "espn" = l.provider;
         try {
-          const rosters = await getLeagueRosters(l.sleeper_league_id);
-          const mine = rosters.find(
-            (r) => r.owner_id === sleeperConn.sleeper_user_id,
-          );
+          const provider = await getProviderForLeague(l, supabase);
+          if (!provider) continue;
+          leagueProvider = provider.kind;
+          const [rosters, leagueMeta] = await Promise.all([
+            provider.getLeagueRosters(providerLeagueId),
+            provider.getLeague(providerLeagueId).catch(() => null),
+          ]);
+          if (provider.getProviderPlayers) {
+            const extra = await provider.getProviderPlayers();
+            Object.assign(players, extra);
+          }
+          const mine = rosters.find((r) => r.owner_id === ownerId);
           starterIds = mine?.starters ?? mine?.players ?? [];
+          allPlayerIds = mine?.players ?? [];
+          lineupSlots = leagueMeta?.roster_positions ?? [];
           if (mine) {
             record = `${mine.settings.wins}-${mine.settings.losses}${mine.settings.ties ? `-${mine.settings.ties}` : ""}`;
           }
@@ -384,6 +441,63 @@ export async function POST(request: Request) {
           dvp,
           nextWeekOpponents,
         );
+
+        // Roster tips: use ESPN projections keyed by provider-native pid.
+        // Sleeper leagues use the name-mirrored projBySleeperId map; ESPN
+        // leagues use the full espn:<id>-keyed map directly.
+        const projForThisLeague =
+          leagueProvider === "espn"
+            ? (projections?.projByPid ?? {})
+            : projBySleeperId;
+        const benchIds = allPlayerIds.filter((pid) => !starterIds.includes(pid));
+        const rosterTipsRaw =
+          starterIds.length > 0
+            ? computeRosterTips({
+                starters: starterIds,
+                bench: benchIds,
+                lineupSlots,
+                players,
+                projByPid: projForThisLeague,
+              })
+            : [];
+        const rosterTips: PulseRosterTip[] = rosterTipsRaw.map((t) => {
+          if (t.kind === "injured_starter") {
+            return {
+              kind: "injured_starter",
+              starter: {
+                name: t.starter.name,
+                position: t.starter.position,
+                team: t.starter.team,
+                injuryStatus: t.starter.injuryStatus,
+              },
+              replacement: t.replacement
+                ? {
+                    name: t.replacement.name,
+                    position: t.replacement.position,
+                    team: t.replacement.team,
+                    projected: Math.round(t.replacement.projected * 10) / 10,
+                  }
+                : undefined,
+            };
+          }
+          return {
+            kind: "suboptimal_start",
+            starter: {
+              name: t.starter.name,
+              position: t.starter.position,
+              team: t.starter.team,
+              projected: Math.round(t.starter.projected * 10) / 10,
+            },
+            replacement: {
+              name: t.replacement.name,
+              position: t.replacement.position,
+              team: t.replacement.team,
+              projected: Math.round(t.replacement.projected * 10) / 10,
+            },
+            deltaProjPts: Math.round(t.deltaProjPts * 10) / 10,
+          };
+        });
+
         const names = roster.map((r) => r.name);
         const { data: news } = await supabase
           .from("player_news")
@@ -396,6 +510,7 @@ export async function POST(request: Request) {
           title: l.league_name,
           record,
           roster,
+          rosterTips,
           news:
             news?.map((n) => ({
               player: n.player_name,
@@ -404,29 +519,104 @@ export async function POST(request: Request) {
             })) ?? [],
         });
       } else if (l.type === "real_team" && l.nfl_team) {
-        // Top 10 rostered skill players on the followed NFL team (by last-N PPR).
+        // Build a pure-football section. NO fantasy signals (no PPR, no
+        // defense-vs-position, no "start/sit" flags) — this reader cares
+        // about the team, not their fantasy lineup.
+
+        // Raw recent game lines per player (rush/rec/pass yds, TDs, etc.).
         const teamIds = Object.entries(players)
           .filter(
             ([, p]) =>
               p.team === l.nfl_team &&
-              ["QB", "RB", "WR", "TE", "K"].includes(p.position ?? ""),
+              ["QB", "RB", "WR", "TE"].includes(p.position ?? ""),
           )
           .map(([id]) => id);
 
-        const roster = hydrateRoster(
-          teamIds,
-          players,
-          recentStatsByWeek,
-          seasonStatsByWeek,
-          dvp,
-          nextWeekOpponents,
-        )
-          .sort(
-            (a, b) =>
-              (b.recentForm?.lastN.pointsPpr ?? 0) -
-              (a.recentForm?.lastN.pointsPpr ?? 0),
-          )
-          .slice(0, 10);
+        const keyPlayers = teamIds
+          .map((pid) => {
+            const p = players[pid];
+            const recentLines = recentStatsByWeek
+              .map((w) => w[pid])
+              .filter((l): l is NonNullable<typeof l> => !!l);
+            if (!p) return null;
+            const games = recentLines.length;
+            const sum = (k: string) =>
+              recentLines.reduce((acc, r) => acc + ((r as Record<string, number>)[k] ?? 0), 0);
+            const avg = (k: string) =>
+              games > 0 ? Math.round((sum(k) / games) * 10) / 10 : 0;
+
+            const name = p.full_name ?? `${p.first_name} ${p.last_name}`;
+            const note =
+              games === 0
+                ? undefined
+                : p.position === "QB"
+                  ? `${avg("pass_yd").toFixed(0)} pass yds / game over last ${games}`
+                  : p.position === "RB"
+                    ? `${(avg("rush_att") + avg("rec")).toFixed(1)} touches, ${avg("rush_yd").toFixed(0)} rush yds / game over last ${games}`
+                    : `${avg("rec").toFixed(1)} rec / ${avg("rec_yd").toFixed(0)} yds / game over last ${games}`;
+
+            return {
+              pid,
+              name,
+              position: p.position,
+              injuryStatus: p.injury_status ?? undefined,
+              recent:
+                games > 0
+                  ? {
+                      games,
+                      rushYds: avg("rush_yd"),
+                      rushTds: avg("rush_td"),
+                      carries: avg("rush_att"),
+                      recYds: avg("rec_yd"),
+                      recTds: avg("rec_td"),
+                      receptions: avg("rec"),
+                      targets: avg("rec_tgt"),
+                      passYds: avg("pass_yd"),
+                      passTds: avg("pass_td"),
+                      ints: avg("pass_int"),
+                      note,
+                    }
+                  : undefined,
+              _sort: sum("pts_ppr"),
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null)
+          .sort((a, b) => b._sort - a._sort)
+          .slice(0, 8)
+          .map(({ name, position, injuryStatus, recent }) => ({
+            name,
+            position,
+            injuryStatus,
+            recent,
+          }));
+
+        // Next-game metadata from ESPN scoreboard.
+        const nextGameData = currentWeekGames.find(
+          (g) => g.home.abbr === l.nfl_team || g.away.abbr === l.nfl_team,
+        );
+        const nextGame = nextGameData
+          ? {
+              opponent:
+                nextGameData.home.abbr === l.nfl_team
+                  ? nextGameData.away.abbr
+                  : nextGameData.home.abbr,
+              homeAway:
+                (nextGameData.home.abbr === l.nfl_team
+                  ? "home"
+                  : "away") as "home" | "away",
+              kickoff: nextGameData.kickoff,
+              venue: nextGameData.venue,
+              spread: nextGameData.spread,
+              overUnder: nextGameData.overUnder,
+              broadcast: nextGameData.broadcast,
+              record: (nextGameData.home.abbr === l.nfl_team
+                ? parseRecord(nextGameData.home.record)
+                : parseRecord(nextGameData.away.record)) ?? undefined,
+              opponentRecord: (nextGameData.home.abbr === l.nfl_team
+                ? parseRecord(nextGameData.away.record)
+                : parseRecord(nextGameData.home.record)) ?? undefined,
+            }
+          : null;
 
         const { data: news } = await supabase
           .from("player_news")
@@ -445,7 +635,8 @@ export async function POST(request: Request) {
           kind: "real_team",
           title: l.league_name,
           teamName: l.nfl_team,
-          roster,
+          keyPlayers,
+          nextGame,
           news:
             news?.map((n) => ({
               player: n.player_name,

@@ -35,7 +35,7 @@ describe("Sleeper API helpers", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("getUser calls the expected endpoint", async () => {
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async () =>
       new Response(
         JSON.stringify({ user_id: "u1", username: "mike", display_name: "Mike", avatar: null }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -56,7 +56,7 @@ describe("Sleeper API helpers", () => {
   });
 
   it("URL-encodes usernames with special chars", async () => {
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async () =>
       new Response(JSON.stringify({ user_id: "u1", username: "a b", display_name: "", avatar: null }), {
         status: 200,
       }),

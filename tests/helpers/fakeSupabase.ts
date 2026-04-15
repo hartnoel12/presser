@@ -1,7 +1,7 @@
 import { vi } from "vitest";
 
 type TableState = {
-  profile?: { plan_tier: "free" | "starter" | "pro" };
+  profile?: { plan_tier: "free" | "starter" | "pro" | "commish" };
   leagueCount?: number;
   insertError?: string | null;
   updateError?: string | null;
@@ -91,22 +91,34 @@ export function makeFakeSupabase(opts: {
       },
       eq: (col: string, value: unknown) => {
         where[col] = value;
-        if (headMode) {
-          return Promise.resolve({
-            count: state.leagueCount ?? 0,
-            error: null,
-          });
-        }
         return chain;
       },
-      single: () => Promise.resolve({ data: state.profile ?? null, error: null }),
-      maybeSingle: () => Promise.resolve({ data: state.profile ?? null, error: null }),
+      neq: (col: string, value: unknown) => {
+        where[`neq:${col}`] = value;
+        return chain;
+      },
+      single: () =>
+        Promise.resolve({ data: (state.profile ?? null) as unknown, error: null }),
+      maybeSingle: () =>
+        Promise.resolve({ data: (state.profile ?? null) as unknown, error: null }),
       returns: () => chain,
       order: () => chain,
       limit: () => chain,
       in: () => chain,
       gte: () => chain,
       not: () => chain,
+      // When the query was started with { head: true, count: ... }, awaiting
+      // the chain should resolve to the count shape. Otherwise we leave it as
+      // a thenable that yields { data: null } (not typically awaited in prod).
+      then: (
+        resolve: (v: unknown) => unknown,
+        reject?: (e: unknown) => unknown,
+      ) => {
+        const value = headMode
+          ? { count: state.leagueCount ?? 0, error: null }
+          : { data: null, error: null };
+        return Promise.resolve(value).then(resolve, reject);
+      },
     };
     return chain;
   }

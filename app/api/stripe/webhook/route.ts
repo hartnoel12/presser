@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 
 async function updatePlanByCustomer(
   customerId: string,
-  planTier: "free" | "starter" | "pro",
+  planTier: "free" | "starter" | "pro" | "commish",
 ) {
   const supabase = createServiceRoleClient();
   await supabase

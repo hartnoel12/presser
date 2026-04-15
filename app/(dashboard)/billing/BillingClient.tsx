@@ -44,9 +44,21 @@ const PLANS: PlanSpec[] = [
     priceNote: "per month",
     features: [
       "Unlimited leagues",
-      "League Letter (weekly recap)",
+      "1 League Letter",
       "Manager nicknames",
       "SMS delivery",
+    ],
+  },
+  {
+    id: "commish",
+    name: "Commish",
+    price: "$29",
+    priceNote: "per month",
+    features: [
+      "Everything in Pro",
+      "Unlimited League Letters",
+      "Run every league you're in",
+      "Priority support",
     ],
   },
 ];
@@ -120,7 +132,7 @@ export function BillingClient({
         )}
       </div>
 
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
         {PLANS.map((p) => (
           <div
             key={p.id}
@@ -174,7 +186,12 @@ export function BillingClient({
 }
 
 // Direction of plan change — free=0, starter=1, pro=2.
-const PLAN_RANK: Record<PlanTier, number> = { free: 0, starter: 1, pro: 2 };
+const PLAN_RANK: Record<PlanTier, number> = {
+  free: 0,
+  starter: 1,
+  pro: 2,
+  commish: 3,
+};
 
 function TierButton({
   currentPlan,

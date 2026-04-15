@@ -89,3 +89,99 @@ describe("computePlayoffOdds", () => {
     expect(strong.playoffPct).toBeGreaterThan(weak.playoffPct);
   });
 });
+
+describe("computePlayoffOdds — preseason strength signal", () => {
+  // All teams are 0-0 / 0 points (Week 1 preview). Without a strength
+  // hint the seeds would be arbitrary (input-order alphabetical after
+  // the deterministic sort).
+  const preseasonSnapshots = [
+    team("alex", 0, 0, 0, 0),
+    team("bo", 0, 0, 0, 0),
+    team("cass", 0, 0, 0, 0),
+    team("dana", 0, 0, 0, 0),
+    team("eli", 0, 0, 0, 0),
+    team("flo", 0, 0, 0, 0),
+  ];
+
+  it("seeds by preseasonStrength when all teams are 0-0/0pts", () => {
+    const odds = computePlayoffOdds({
+      snapshots: preseasonSnapshots,
+      weeksRemaining: 13,
+      playoffSlots: 4,
+      iterations: 100,
+      preseasonStrength: {
+        // cass has the best roster → should be seed 1
+        alex: 100,
+        bo: 80,
+        cass: 500,
+        dana: 40,
+        eli: 20,
+        flo: 300,
+      },
+    });
+    const cass = odds.find((o) => o.manager === "cass")!;
+    const flo = odds.find((o) => o.manager === "flo")!;
+    const eli = odds.find((o) => o.manager === "eli")!;
+    expect(cass.currentSeed).toBe(1);
+    expect(flo.currentSeed).toBe(2);
+    expect(eli.currentSeed).toBe(6);
+  });
+
+  it("stronger preseason rosters get higher playoff odds", () => {
+    const odds = computePlayoffOdds({
+      snapshots: preseasonSnapshots,
+      weeksRemaining: 13,
+      playoffSlots: 4,
+      iterations: 600,
+      preseasonStrength: {
+        alex: 100,
+        bo: 100,
+        cass: 700, // clearly best
+        dana: 100,
+        eli: 100,
+        flo: 0, // clearly worst
+      },
+    });
+    const cass = odds.find((o) => o.manager === "cass")!;
+    const flo = odds.find((o) => o.manager === "flo")!;
+    expect(cass.playoffPct).toBeGreaterThan(flo.playoffPct);
+    // Meaningful gap, not just noise
+    expect(cass.playoffPct - flo.playoffPct).toBeGreaterThan(15);
+  });
+
+  it("IGNORES preseasonStrength once games have been played (in-season)", () => {
+    // One team has a real record — we're no longer in preseason. The
+    // strength hint should have zero effect on seeding; wins dominate.
+    const snapshots = [
+      team("winner", 8, 0, 130),
+      team("loser", 0, 8, 80),
+    ];
+    const odds = computePlayoffOdds({
+      snapshots,
+      weeksRemaining: 6,
+      playoffSlots: 1,
+      iterations: 200,
+      preseasonStrength: {
+        winner: 0, // tell it winner has the "worst" preseason
+        loser: 999, // and loser has the "best"
+      },
+    });
+    const winner = odds.find((o) => o.manager === "winner")!;
+    const loser = odds.find((o) => o.manager === "loser")!;
+    expect(winner.currentSeed).toBe(1);
+    expect(loser.currentSeed).toBe(2);
+    expect(winner.playoffPct).toBeGreaterThan(loser.playoffPct);
+  });
+
+  it("without preseasonStrength, preview-mode seeds fall back to input order", () => {
+    const odds = computePlayoffOdds({
+      snapshots: preseasonSnapshots,
+      weeksRemaining: 13,
+      playoffSlots: 4,
+      iterations: 100,
+    });
+    // No strength = arbitrary but deterministic (stable sort preserves input order)
+    expect(odds[0].currentSeed).toBe(1);
+    expect(odds[5].currentSeed).toBe(6);
+  });
+});

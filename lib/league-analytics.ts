@@ -185,8 +185,22 @@ export type WeekNarrative = {
   byeRosterIds: number[];
   highScorer: { manager: string; points: number } | null;
   lowScorer: { manager: string; points: number } | null;
-  blowout: { home: string; away: string; margin: number } | null;
-  nailbiter: { home: string; away: string; margin: number } | null;
+  // `winner` / `loser` are the manager names explicitly; `home`/`away` is
+  // the raw pairing and should NOT be assumed to be the winner/loser.
+  blowout: {
+    home: string;
+    away: string;
+    margin: number;
+    winner: string;
+    loser: string;
+  } | null;
+  nailbiter: {
+    home: string;
+    away: string;
+    margin: number;
+    winner: string;
+    loser: string;
+  } | null;
   highScoringLoser: { manager: string; points: number } | null;
   benchRegrets: Array<{
     manager: string;
@@ -447,19 +461,29 @@ export function buildWeekNarrative(
 
   const byMargin = [...mx].sort((a, b) => b.margin - a.margin);
   const blowout = byMargin[0]
-    ? {
-        home: byMargin[0].home.manager,
-        away: byMargin[0].away.manager,
-        margin: byMargin[0].margin,
-      }
+    ? (() => {
+        const m = byMargin[0];
+        return {
+          home: m.home.manager,
+          away: m.away.manager,
+          margin: m.margin,
+          winner: m.winner === "home" ? m.home.manager : m.away.manager,
+          loser: m.winner === "home" ? m.away.manager : m.home.manager,
+        };
+      })()
     : null;
   const byCloseness = [...mx].sort((a, b) => a.margin - b.margin);
   const nailbiter = byCloseness[0]
-    ? {
-        home: byCloseness[0].home.manager,
-        away: byCloseness[0].away.manager,
-        margin: byCloseness[0].margin,
-      }
+    ? (() => {
+        const m = byCloseness[0];
+        return {
+          home: m.home.manager,
+          away: m.away.manager,
+          margin: m.margin,
+          winner: m.winner === "home" ? m.home.manager : m.away.manager,
+          loser: m.winner === "home" ? m.away.manager : m.home.manager,
+        };
+      })()
     : null;
 
   // High-scoring loser: lost but had more points than the median.

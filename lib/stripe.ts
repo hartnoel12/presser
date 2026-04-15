@@ -14,5 +14,6 @@ export function priceIdToPlan(priceId: string | null | undefined): PlanTier {
   if (!priceId) return "free";
   if (priceId === process.env.STRIPE_STARTER_PRICE_ID) return "starter";
   if (priceId === process.env.STRIPE_PRO_PRICE_ID) return "pro";
+  if (priceId === process.env.STRIPE_COMMISH_PRICE_ID) return "commish";
   return "free";
 }

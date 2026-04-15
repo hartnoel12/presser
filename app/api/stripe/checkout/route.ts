@@ -11,13 +11,17 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Unauthenticated" }, { status: 401 });
   }
 
-  const { plan } = (await request.json()) as { plan?: "starter" | "pro" };
+  const { plan } = (await request.json()) as {
+    plan?: "starter" | "pro" | "commish";
+  };
   const priceId =
     plan === "starter"
       ? process.env.STRIPE_STARTER_PRICE_ID
       : plan === "pro"
         ? process.env.STRIPE_PRO_PRICE_ID
-        : null;
+        : plan === "commish"
+          ? process.env.STRIPE_COMMISH_PRICE_ID
+          : null;
   if (!priceId) {
     return NextResponse.json({ error: "Invalid plan" }, { status: 400 });
   }

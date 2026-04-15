@@ -15,9 +15,9 @@ const dmSans = DM_Sans({
 });
 
 export const metadata: Metadata = {
-  title: "The Presser — Your AI sports briefing",
+  title: "The Presser — Your morning sports briefing",
   description:
-    "Personalized AI-written sports briefings for fantasy managers and real fans. Injuries, weather, matchups — filtered to what you care about.",
+    "Sharp, specific sports briefings for fantasy managers and real fans. Injuries, weather, matchups — filtered to what you care about.",
 };
 
 export default function RootLayout({
@@ -31,7 +31,9 @@ export default function RootLayout({
       className={`${playfair.variable} ${dmSans.variable}`}
       suppressHydrationWarning
     >
-      <body className="min-h-dvh">{children}</body>
+      <body className="min-h-dvh" suppressHydrationWarning>
+        {children}
+      </body>
     </html>
   );
 }

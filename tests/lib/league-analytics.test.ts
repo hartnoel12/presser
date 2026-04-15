@@ -118,6 +118,17 @@ describe("buildWeekNarrative", () => {
     expect(n.nailbiter?.margin).toBeCloseTo(0.2, 1);
   });
 
+  it("blowout + nailbiter tag winner AND loser explicitly (no flipping possible)", () => {
+    // Alex (140) blew out Maria (75) → Alex winner, Maria loser
+    // Sam (100.1) squeaked past Jake (99.9) → Sam winner, Jake loser
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const n = buildWeekNarrative(1, matchups, teamById as any);
+    expect(n.blowout?.winner).toBe("Alex");
+    expect(n.blowout?.loser).toBe("Maria");
+    expect(n.nailbiter?.winner).toBe("Sam");
+    expect(n.nailbiter?.loser).toBe("Jake");
+  });
+
   it("names high scorer and low scorer", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const n = buildWeekNarrative(1, matchups, teamById as any);
@@ -198,7 +209,8 @@ describe("computeStreaks", () => {
         ],
       },
     ];
-    const out = computeStreaks(snapshots, history);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const out = computeStreaks(snapshots, history as any);
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({ manager: "Jake", type: "loss", length: 3 });
   });
@@ -219,7 +231,8 @@ describe("computeStreaks", () => {
         ],
       },
     ];
-    expect(computeStreaks(snapshots, history)).toHaveLength(0);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect(computeStreaks(snapshots, history as any)).toHaveLength(0);
   });
 });
 
@@ -266,7 +279,8 @@ describe("computeRivalries", () => {
         ],
       },
     ];
-    const out = computeRivalries(snapshots, history);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const out = computeRivalries(snapshots, history as any);
     expect(out).toHaveLength(1);
     expect(out[0].aWins + out[0].bWins).toBe(3);
     expect(out[0].lastMeeting?.week).toBe(10);
