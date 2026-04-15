@@ -75,7 +75,7 @@ export function SettingsClient({
           <div>
             <div className="text-sm font-medium">Personal Pulse emails</div>
             <div className="text-xs text-muted-foreground">
-              Your daily briefing.
+              Thursdays for fantasy, game-day for your NFL teams.
             </div>
           </div>
           <Switch

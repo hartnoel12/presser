@@ -8,7 +8,10 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "dry:league-letter": "node scripts/dry-run.mjs league-letter",
+    "dry:personal-pulse": "node scripts/dry-run.mjs personal-pulse",
+    "dry:ingest-news": "node scripts/dry-run.mjs ingest-news"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.89.0",

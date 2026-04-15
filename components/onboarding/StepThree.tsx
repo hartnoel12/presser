@@ -75,7 +75,9 @@ export function StepThree({
           Delivery preferences
         </h2>
         <p className="text-sm text-muted-foreground">
-          Where and when to send your briefing.
+          Where to send, and what time. Fantasy briefings fire Thursday
+          mornings; NFL-team briefings fire the morning of game day. No
+          noise on off-days.
         </p>
       </div>
 

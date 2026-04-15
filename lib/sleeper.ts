@@ -116,6 +116,49 @@ export async function getNFLState(): Promise<NFLState> {
   return sleeperFetch<NFLState>("/state/nfl");
 }
 
+export type PlayerStatLine = {
+  pts_ppr?: number;
+  pts_half_ppr?: number;
+  pts_std?: number;
+  rush_att?: number;
+  rush_yd?: number;
+  rush_td?: number;
+  rec?: number;
+  rec_tgt?: number;
+  rec_yd?: number;
+  rec_td?: number;
+  pass_att?: number;
+  pass_cmp?: number;
+  pass_yd?: number;
+  pass_td?: number;
+  pass_int?: number;
+  // Sleeper returns many more fields — left permissive.
+  [k: string]: number | undefined;
+};
+
+// Per-process cache for weekly stats. Data for completed weeks is immutable,
+// so caching within a single cron run is safe and cheap.
+const _weeklyStatsCache = new Map<string, Record<string, PlayerStatLine>>();
+
+export async function getWeeklyStats(
+  season: string | number,
+  week: number,
+  seasonType: "regular" | "post" | "pre" = "regular",
+): Promise<Record<string, PlayerStatLine>> {
+  const key = `${seasonType}:${season}:${week}`;
+  const cached = _weeklyStatsCache.get(key);
+  if (cached) return cached;
+
+  const path = `/stats/nfl/${seasonType}/${season}/${week}`;
+  const data = await sleeperFetch<Record<string, PlayerStatLine>>(path);
+  _weeklyStatsCache.set(key, data);
+  return data;
+}
+
+export function _clearWeeklyStatsCache() {
+  _weeklyStatsCache.clear();
+}
+
 // Sleeper's player list is ~5MB. Use getCachedNFLPlayers() in app code;
 // this is the raw fetcher used by the daily refresh + as a stale-cache
 // fallback.

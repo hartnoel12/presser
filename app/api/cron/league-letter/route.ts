@@ -9,6 +9,7 @@ import {
   getNFLState,
   getCachedNFLPlayers,
   getLeagueChain,
+  getWeeklyStats,
 } from "@/lib/sleeper";
 import type {
   H2HMeeting,
@@ -31,6 +32,8 @@ import {
   rosteredTeamCounts,
 } from "@/lib/espn";
 import { computePlayoffOdds } from "@/lib/playoff-odds";
+import { decideLetterMode, detectLeagueFormat, deriveValueFormat } from "@/lib/letter-mode";
+import { getFantasyCalcValues, buildValueLookup } from "@/lib/fantasycalc";
 import { generateLeagueLetter, type LeagueLetterContext } from "@/lib/anthropic";
 import { sendEmail } from "@/lib/resend";
 import { wrapEmail } from "@/lib/email-template";
@@ -75,18 +78,71 @@ export async function POST(request: Request) {
   if (!authorized(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+
+  const url = new URL(request.url);
+  const forceOffseason = url.searchParams.get("force") === "1";
+  const dryRun = url.searchParams.get("dry") === "1";
+  const skipAI = url.searchParams.get("skip_ai") === "1";
+  const targetLeagueId = url.searchParams.get("league_id");
+
+  const dryPreviews: Array<{
+    league: string;
+    subject?: string;
+    contextOnly?: boolean;
+    recipients: { users: string[]; invites: string[] };
+    html?: string;
+    text?: string;
+    contextPreview?: unknown;
+  }> = [];
+
   const supabase = createServiceRoleClient();
 
-  const { data: leagues } = await supabase
+  // ── Offseason guard ────────────────────────────────────────────────────
+  // Allow `regular` and `post` NFL weeks (we need `post` because some leagues
+  // finish their championship on NFL Week 18 and the final recap goes out
+  // Thursday of NFL Week 19 when the league is in "post" season_type).
+  // `?force=1` bypasses the guard (useful for manual testing).
+  let nflWeek = 0;
+  let nflSeasonType = "regular";
+  if (!forceOffseason) {
+    let skipReason: string | null = null;
+    try {
+      const state = await getNFLState();
+      nflWeek = state.display_week ?? state.week ?? state.leg ?? 0;
+      nflSeasonType = state.season_type;
+      if (state.season_type !== "regular" && state.season_type !== "post") {
+        skipReason = `season_type=${state.season_type} (pre/off)`;
+      }
+    } catch (err) {
+      skipReason = `NFL state fetch failed: ${err instanceof Error ? err.message : "unknown"}`;
+    }
+    if (skipReason) {
+      await supabase.from("cron_errors").insert({
+        source: "cron_league_letter",
+        event_type: "offseason_skip",
+        message: skipReason,
+      });
+      return NextResponse.json({ sent: 0, skipped: true, skipReason });
+    }
+  } else {
+    // Under ?force=1 skip remote NFL state call — let per-league logic + the
+    // force flag determine behavior. Use display_week=2 as a safe default
+    // (regular-mode recap).
+    nflWeek = Number(url.searchParams.get("nfl_week") ?? 2);
+    nflSeasonType = url.searchParams.get("nfl_season_type") ?? "regular";
+  }
+
+  let q = supabase
     .from("leagues")
     .select("*")
     .eq("league_letter_enabled", true)
     .eq("type", "fantasy")
-    .eq("is_active", true)
-    .returns<League[]>();
+    .eq("is_active", true);
+  if (targetLeagueId) q = q.eq("id", targetLeagueId);
+  const { data: leagues } = await q.returns<League[]>();
 
   if (!leagues || leagues.length === 0) {
-    return NextResponse.json({ sent: 0 });
+    return NextResponse.json({ sent: 0, dryRun, dryPreviews });
   }
 
   const week = await currentNFLWeek();
@@ -96,18 +152,103 @@ export async function POST(request: Request) {
   for (const l of leagues) {
     if (!l.sleeper_league_id) continue;
     try {
-      const [meta, rosters, users, matchups, txns] = await Promise.all([
-        getLeague(l.sleeper_league_id),
+      const leagueMeta = await getLeague(l.sleeper_league_id);
+      const mode = decideLetterMode(nflWeek, nflSeasonType, leagueMeta);
+      if (mode === "skip") {
+        await supabase.from("cron_errors").insert({
+          source: "cron_league_letter",
+          event_type: "league_skip",
+          message: `${l.league_name}: no letter for NFL week ${nflWeek} (${nflSeasonType})`,
+        });
+        continue;
+      }
+
+      // Preview mode has no current-week matchups (games not played yet).
+      // In that case we recap week = 0 and skip transactions.
+      const recapWeek =
+        mode === "preview" ? 0 : mode === "final_recap" ? week : week;
+      const fetchMatchups = mode === "preview";
+
+      const [rosters, users, matchups, txns] = await Promise.all([
         getLeagueRosters(l.sleeper_league_id),
         getLeagueUsers(l.sleeper_league_id),
-        getMatchups(l.sleeper_league_id, week),
-        getTransactions(l.sleeper_league_id, week).catch(() => []),
+        fetchMatchups
+          ? Promise.resolve([])
+          : getMatchups(l.sleeper_league_id, recapWeek).catch(() => []),
+        fetchMatchups
+          ? Promise.resolve([])
+          : getTransactions(l.sleeper_league_id, recapWeek).catch(() => []),
       ]);
+      const meta = leagueMeta;
 
       const snapshots = buildTeamSnapshots(rosters, users);
       const teamById = new Map(snapshots.map((s) => [s.rosterId, s]));
-      const weekNarrative = buildWeekNarrative(week, matchups, teamById, players);
-      const txSummary = summarizeTransactions(txns, rosters, users, players);
+      const weekNarrative =
+        mode === "preview"
+          ? {
+              weekNumber: 0,
+              matchups: [],
+              byeRosterIds: [],
+              highScorer: null,
+              lowScorer: null,
+              blowout: null,
+              nailbiter: null,
+              highScoringLoser: null,
+              benchRegrets: [],
+            }
+          : buildWeekNarrative(recapWeek, matchups, teamById, players);
+
+      const leagueFormat = detectLeagueFormat(meta);
+
+      // Fetch the last 3 weeks of Sleeper stats so we can value trades by
+      // recent PPR (used for redraft). Cheap: cached in-process, skipped for
+      // preview (recapWeek=0).
+      const tradeValueWeeks: Array<Record<string, { pts_ppr?: number }>> = [];
+      if (mode !== "preview" && recapWeek > 0) {
+        for (let w = Math.max(1, recapWeek - 2); w <= recapWeek; w++) {
+          try {
+            tradeValueWeeks.push(
+              (await getWeeklyStats(meta.season, w)) as Record<
+                string,
+                { pts_ppr?: number }
+              >,
+            );
+          } catch {
+            // skip; valueTrade tolerates missing weeks
+          }
+        }
+      }
+
+      // For dynasty / keeper leagues, pull FantasyCalc market values. These
+      // are forward-looking (asset-based) and way more meaningful than
+      // recent PPR for long-term rosters. Redraft stays on recent PPR.
+      // Full league-shape snapshot — drives FantasyCalc params AND surfaces
+      // to the prompt so Claude can reason about superflex / TEP / PPR.
+      const vf = deriveValueFormat(meta);
+
+      let marketValuesByPlayer: Record<string, number> | undefined;
+      if (leagueFormat === "dynasty" || leagueFormat === "keeper") {
+        try {
+          const fc = await getFantasyCalcValues({
+            isDynasty: vf.isDynasty,
+            numQbs: vf.numQbs,
+            numTeams: vf.numTeams,
+            ppr: vf.ppr,
+          });
+          marketValuesByPlayer = buildValueLookup(fc, players);
+        } catch (err) {
+          console.error("FantasyCalc fetch failed for", l.id, err);
+        }
+      }
+
+      const txSummary = summarizeTransactions(
+        txns,
+        rosters,
+        users,
+        players,
+        tradeValueWeeks,
+        marketValuesByPlayer,
+      );
 
       // Pull last 7 days of player news to attach context to injury flags.
       const sevenDaysAgo = new Date(
@@ -382,7 +523,10 @@ export async function POST(request: Request) {
       const ctx: LeagueLetterContext = {
         leagueName: l.league_name,
         season: meta.season,
-        weekNumber: week,
+        weekNumber: mode === "preview" ? 1 : recapWeek,
+        mode,
+        format: leagueFormat,
+        formatDetail: vf,
         tone: (l.league_letter_tone ?? "funny_savage") as LeagueLetterContext["tone"],
         nicknames: (l.manager_nicknames ?? {}) as Record<string, string>,
         nextWeek: nextWeekCtx,
@@ -434,6 +578,16 @@ export async function POST(request: Request) {
         injuryToll,
       };
 
+      if (skipAI) {
+        dryPreviews.push({
+          league: l.league_name,
+          contextOnly: true,
+          recipients: { users: [], invites: [] },
+          contextPreview: ctx,
+        });
+        continue;
+      }
+
       const result = await generateLeagueLetter(ctx);
 
       // Send to the league owner (v1). Find all Presser users whose sleeper_user_id is in this league.
@@ -465,9 +619,17 @@ export async function POST(request: Request) {
 
       let canonicalShareToken: string | null = null;
 
+      const userRecipients: string[] = [];
+      const inviteRecipients: string[] = [];
+
       for (const p of profiles ?? []) {
         if (!p.email) continue;
         if (!allowed.has(p.id)) continue;
+
+        if (dryRun) {
+          userRecipients.push(p.email);
+          continue;
+        }
 
         const { data: inserted } = await supabase
           .from("newsletters")
@@ -521,6 +683,10 @@ export async function POST(request: Request) {
 
       for (const inv of invites ?? []) {
         if (inv.opted_out) continue;
+        if (dryRun) {
+          inviteRecipients.push(inv.email as string);
+          continue;
+        }
         const unsubscribeUrl = buildUnsubscribeUrl({
           token: inv.invite_token,
           kind: "league_letter",
@@ -543,12 +709,25 @@ export async function POST(request: Request) {
         });
         sent += 1;
       }
+
+      if (dryRun) {
+        dryPreviews.push({
+          league: l.league_name,
+          subject: result.subject,
+          recipients: { users: userRecipients, invites: inviteRecipients },
+          html: wrapEmail({
+            subject: result.subject,
+            bodyHtml: result.html,
+          }),
+          text: result.text,
+        });
+      }
     } catch (err) {
       console.error("league letter error for", l.id, err);
     }
   }
 
-  return NextResponse.json({ sent });
+  return NextResponse.json({ sent, dryRun, dryPreviews });
 }
 
 export async function GET(request: Request) {

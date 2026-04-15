@@ -110,6 +110,22 @@ export type SleeperUser = {
   avatar: string | null;
 };
 
+export type SleeperLeagueSettings = {
+  playoff_week_start?: number;
+  playoff_teams?: number;
+  playoff_round_type?: number;
+  last_scored_leg?: number;
+  leg?: number;
+  // Sleeper convention: 0 = redraft, 1 = keeper, 2 = dynasty.
+  type?: number;
+  max_keepers?: number;
+  // Rarely set explicitly — most leagues derive QB count from roster_positions.
+  num_qbs?: number;
+  [k: string]: unknown;
+};
+
+export type LeagueFormat = "redraft" | "keeper" | "dynasty";
+
 export type SleeperLeague = {
   league_id: string;
   name: string;
@@ -117,7 +133,9 @@ export type SleeperLeague = {
   sport: string;
   avatar: string | null;
   scoring_settings?: Record<string, number>;
-  settings?: Record<string, unknown>;
+  settings?: SleeperLeagueSettings;
+  // Starting lineup + bench slots, e.g. ["QB","RB","RB","WR","WR","WR","TE","FLEX","SUPER_FLEX","K","DEF","BN",...].
+  roster_positions?: string[];
   total_rosters: number;
 };
 

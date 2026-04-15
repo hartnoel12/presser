@@ -25,18 +25,42 @@ export default function SignupPage() {
     }
     setLoading(true);
     const supabase = createClient();
-    const { error } = await supabase.auth.signUp({
+    const { data: signUpData, error: signUpErr } = await supabase.auth.signUp({
       email,
       password,
       options: {
         emailRedirectTo: `${window.location.origin}/onboarding`,
       },
     });
-    setLoading(false);
-    if (error) {
-      setError(error.message);
+    if (signUpErr) {
+      setLoading(false);
+      setError(signUpErr.message);
       return;
     }
+
+    // If the Supabase project has "Confirm email" turned ON, signUp returns
+    // a user but NO session — the user would be stuck at /login until they
+    // clicked the email link. We bypass that by signing them in directly:
+    // the password is correct, Supabase will mint a session even when the
+    // email is unverified. They'll see a "Verify your email" banner on the
+    // dashboard but can use the app immediately.
+    if (!signUpData.session) {
+      const { error: signInErr } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+      if (signInErr) {
+        setLoading(false);
+        // Rare: some projects disallow unverified sign-in. Fall back to the
+        // legacy "check your email" state.
+        setError(
+          "Account created. Check your email for a verification link, then sign in.",
+        );
+        return;
+      }
+    }
+
+    setLoading(false);
     router.push("/onboarding");
     router.refresh();
   }

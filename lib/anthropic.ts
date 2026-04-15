@@ -18,6 +18,43 @@ function client() {
   return _client;
 }
 
+export type PulseRosterEntry = {
+  name: string;
+  team: string | null;
+  position: string | null;
+  recentForm?: {
+    lastN: {
+      games: number;
+      carries: number;
+      rushYds: number;
+      targets: number;
+      receptions: number;
+      recYds: number;
+      passAtt: number;
+      passYds: number;
+      pointsPpr: number;
+    };
+    season: { games: number; pointsPpr: number };
+    trend: "up" | "down" | "flat";
+    note?: string;
+  };
+  opponentDefenseRank?: {
+    opponent: string;
+    rank: number;
+    of: number;
+    fantasyPointsAllowed: number;
+  };
+};
+
+export type PulseWeather = {
+  location: string;
+  tempF: number;
+  precipitation: number;
+  windMph: number;
+  summary: string;
+  notable: boolean;
+};
+
 export type PulseContext = {
   userName: string;
   sections: Array<{
@@ -25,16 +62,10 @@ export type PulseContext = {
     title: string;
     teamName?: string;
     record?: string;
-    roster?: Array<{ name: string; team: string | null; position: string | null }>;
+    roster?: PulseRosterEntry[];
     opponentRoster?: Array<{ name: string; team: string | null }>;
     news?: Array<{ player: string; headline: string; rawText: string }>;
-    weather?: {
-      location: string;
-      tempF: number;
-      precipitation: number;
-      windMph: number;
-      summary: string;
-    } | null;
+    weather?: PulseWeather | null;
   }>;
 };
 
@@ -84,10 +115,26 @@ export type PlayoffOddsRow = {
   byePct: number;
 };
 
+export type LetterMode = "preview" | "regular" | "final_recap";
+
+export type FormatDetail = {
+  isDynasty: boolean;
+  numQbs: 1 | 2;
+  numTeams: number;
+  ppr: 0 | 0.5 | 1;
+  tePremiumBonus: number;
+  superflex: boolean;
+  hasTEP: boolean;
+  rosterShape: string;
+};
+
 export type LeagueLetterContext = {
   leagueName: string;
   season: string;
   weekNumber: number;
+  mode: LetterMode;
+  format: "redraft" | "keeper" | "dynasty";
+  formatDetail: FormatDetail;
   tone: "funny_savage" | "analytical_edge" | "pure_chaos";
   nicknames: Record<string, string>;
   nflWatch: NflWatchGame[];
@@ -243,33 +290,44 @@ export function markdownToHtml(md: string): string {
 export async function generatePersonalPulse(
   ctx: PulseContext,
 ): Promise<NewsletterResult> {
-  const msg = await client().messages.create({
-    model: MODEL,
-    max_tokens: 1500,
-    system:
-      "You are a sharp, knowledgeable sports analyst writing personalized morning briefings for The Presser — a premium sports newsletter. Write like The Athletic: clear, smart, with personality. No filler, no fluff.",
-    messages: [
-      {
-        role: "user",
-        content: `Write a personalized morning sports briefing for ${ctx.userName}.
+  const system = `You are a sharp, knowledgeable sports analyst writing personalized morning briefings for The Presser. Write like The Athletic: clear, smart, with personality. No filler. No 7am platitudes.
 
-For each league/team, write a section with a bold header. Cover:
-- Injury concerns or player news from the last 24 hours
-- Weather impacts for upcoming games (flag with 🌧️)
-- Opponent injury news affecting matchups
-- One clear actionable recommendation per section
+CRITICAL — SPECIFICITY:
+- Every claim must come from CONTEXT. Do NOT invent stats, storylines, or players.
+- When roster entries have a \`recentForm.note\` or specific numbers, USE THEM. Example: "Stevenson's averaged 19 touches over the last 3 weeks" — pulled directly from lastN.
+- When an entry has \`opponentDefenseRank\`, cite it when extreme (rank <= 8 = tough matchup, rank >= 24 = juicy). Example: "Kittle draws Washington — 30th vs TE."
+- When \`weather.notable\` is true, surface it; otherwise ignore weather entirely (don't manufacture a weather callout just to have one).
+- When \`news\` has last-24h headlines, name the player + the specific situation (Q/D/IR).
+- A short, numeric sentence beats a long generic one.`;
 
-Flag urgent news with 🚨. Flag positive news with ✅.
-350–500 words total. Be direct — this person is reading at 7am before lineup locks.
+  const user = `Write ${ctx.userName}'s morning briefing.
+
+For each section in CONTEXT, write a ## header (league name or team name) and 3-5 short paragraphs covering, in this order:
+
+1. Injury concern — only if the \`news\` array has relevant items. Lead with 🚨 for Out/IR/Doubtful, ✅ for Cleared/Full/Returning.
+2. Weather — only if \`weather\` is present AND \`weather.notable\` is true. Lead with 🌧️. Tie it to a specific starter when possible.
+3. Matchup lean — use \`opponentDefenseRank\` to highlight the 1-2 most lopsided matchups on the roster. Lead with ✅ when in your favor.
+4. Form / story to watch — cite ONE specific \`recentForm.note\` or \`lastN\` number per section. E.g. "Bijan's on 24 touches/game over 3 weeks — trending up."
+5. Action line — "Action:" followed by one clear lineup / waiver call.
+
+Style:
+- 350-500 words total across all sections.
+- No "Welcome to your briefing" opener. Start with the first league/team.
+- If a data field is missing, skip that beat rather than invent filler.
 
 Output format:
-First line: "Subject: <short subject line under 80 chars>"
-Then the briefing body in markdown with ## section headers.
+Line 1 exactly: "Subject: <short subject under 80 chars>"
+Line 2: blank
+Then the briefing in markdown.
 
-Context:
-${JSON.stringify(ctx, null, 2)}`,
-      },
-    ],
+===== CONTEXT =====
+${JSON.stringify(ctx, null, 2)}`;
+
+  const msg = await client().messages.create({
+    model: MODEL,
+    max_tokens: 1800,
+    system,
+    messages: [{ role: "user", content: user }],
   });
   const raw = msg.content
     .filter((b) => b.type === "text")
@@ -331,6 +389,16 @@ Block types (use in this order — but ONLY include those with relevant data):
      "rows": [ { "manager": "Alex", "seed": 1, "playoffPct": 99.4, "byePct": 78.2 } ],
      "note": "<2-3 sentences explaining the race — who clinched, who is on the bubble, who is cooked>" }
 
+9. TRADE ANALYSIS — one block per completed trade this week (data in transactions.trades):
+{ "type": "trade_analysis",
+  "managers": ["Alex", "Maria"],
+  "playersByManager": { "Alex": ["Puka Nacua"], "Maria": ["Bijan Robinson", "Zach Charbonnet"] },
+  "recentValueByManager": { "Alex": 42.1, "Maria": 18.7 },
+  "verdict": "lopsided" | "fair" | "wait_and_see",
+  "narrative": "<2-4 sentences: who's winning the trade right now, whose floor improved, whether it's a long-term play (keeper/dynasty) vs. short-term push (redraft)>" }
+
+Use the "verdict" already computed in the transactions data if provided. Don't skip: if a trade exists, you MUST emit a trade_analysis block for it.
+
 CRITICAL:
 - The JSON must parse cleanly. No trailing commas. No comments.
 - DO NOT include block types not listed above.
@@ -359,9 +427,48 @@ ${tone.example}
 
 ${BLOCKS_SCHEMA_HINT}`;
 
-  const user = `Generate the JSON for Week ${ctx.weekNumber} of "${ctx.leagueName}" (${ctx.season} season).
-${ctx.weeksRemaining > 0 ? `${ctx.weeksRemaining} weeks remain in the regular season — include a playoff_race block.` : "Regular season is over — skip playoff_race."}
+  const modeDirective =
+    ctx.mode === "preview"
+      ? `THIS IS THE WEEK 1 SEASON PREVIEW for "${ctx.leagueName}" (${ctx.season}). No games have been played yet this season.
+DO NOT include any recap_matchup blocks (no scores exist).
+DO include: intro, power_rankings (pre-season, based on PAST SEASONS + offseason moves), lore (multi-season callbacks, feuds, the defending champ, payback plots), preview_matchup blocks for every Week 1 pairing in nextWeek (cite h2h from pastSeasons), nfl_watchlist, optionally playoff_race (preseason projection — say so in the note).
+Preseason power rankings: rely on pastSeasonStandings + rivalriesThisSeason + returning champion + new nicknames. 'Luck' is undefined here — don't reference it.`
+      : ctx.mode === "final_recap"
+        ? `THIS IS THE FINAL SEASON RECAP for "${ctx.leagueName}" (${ctx.season}). The championship game is complete.
+DO include: intro (eulogize the season), recap_matchup for the championship week's games (winner crowned), spotlight (the champion + their defining moment), power_rankings (FINAL standings), lore (season-long narratives + callbacks to earlier past letters), playoff_race ONLY if it's a "final standings" snapshot (note this is the final result).
+DO NOT include: preview_matchup, nfl_watchlist (irrelevant — league's done).
+Lean heavily on the season arc and past letters — season-end is the time for receipts.`
+        : `THIS IS A REGULAR IN-SEASON LETTER for Week ${ctx.weekNumber} of "${ctx.leagueName}" (${ctx.season}). Games are complete.
+${ctx.weeksRemaining > 0 ? `${ctx.weeksRemaining} weeks remain in the regular season — include a playoff_race block.` : "Regular season is over (playoffs ongoing) — skip playoff_race."}`;
+
+  const formatDirective =
+    ctx.format === "dynasty"
+      ? `LEAGUE FORMAT: DYNASTY. Rosters carry over year to year. Past-season standings, H2H history, and multi-year narratives are load-bearing — lean on them hard. A 3-year losing streak to someone is a real story.`
+      : ctx.format === "keeper"
+        ? `LEAGUE FORMAT: KEEPER. Most rosters reshuffle each year but a handful of players carry over. Past-season pride and rivalries still matter, but don't assume current rosters match last year's. Kept players (if identifiable) are the continuity thread — callable out by name.`
+        : `LEAGUE FORMAT: REDRAFT. Rosters fully redrawn every season. Past-season W/L records are PRIDE STATS only — reference them as bragging rights / scar tissue, NOT as predictive of this year. For preview mode, say explicitly that preseason power rankings are vibes-based; the league is starting fresh.`;
+
+  const fd = ctx.formatDetail;
+  const pprLabel =
+    fd.ppr === 1 ? "full PPR" : fd.ppr === 0.5 ? "half-PPR" : "non-PPR";
+  const tepDirective = fd.hasTEP
+    ? `${fd.tePremiumBonus}-pt TEP — TEs score extra per reception. Market trade values (FantasyCalc) DO NOT account for TEP, so tight ends are worth MORE than their displayed value shows. Flag that in any trade_analysis involving a TE and in TE-related preview lines.`
+    : "standard TE scoring";
+  const sflxDirective = fd.superflex
+    ? "SUPERFLEX — QBs can be played in the flex slot. QB trade values are ~2x 1QB leagues; a trade that ships a QB is always high-leverage. Mention this when QBs are involved in a trade or when a manager has QB depth."
+    : "standard 1QB starting lineup";
+  const rosterLine = fd.rosterShape ? `Starting lineup: ${fd.rosterShape}.` : "";
+
+  const shapeDirective = `LEAGUE SHAPE: ${fd.numQbs}QB (${sflxDirective}), ${pprLabel}, ${tepDirective}. ${rosterLine}`;
+
+  const user = `${modeDirective}
+
+${formatDirective}
+
+${shapeDirective}
+
 ${ctx.injuries.length > 0 ? `INJURY NOTE: ${ctx.injuries.length} starters are currently flagged. Work the most severe ones into the relevant recap_matchup or preview_matchup narratives ("Maria already without McCaffrey…"). Don't make a separate injury block.` : ""}
+${ctx.transactions.trades.length > 0 ? `TRADES THIS WEEK: ${ctx.transactions.trades.length} — emit a trade_analysis block for EACH one.` : ""}
 Manager nicknames: ${JSON.stringify(ctx.nicknames)}.
 
 ===== LEAGUE DATA =====

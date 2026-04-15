@@ -8,7 +8,7 @@ export type PlayerNewsItem = {
   publishedAt: string;
 };
 
-const RSS_URL = "https://www.rotowire.com/rss/nfl-news.php";
+const RSS_URL = "https://www.rotowire.com/rss/news.php?sport=NFL";
 
 // Rotowire headlines typically look like:
 //   "PlayerName (TEAM) - note"

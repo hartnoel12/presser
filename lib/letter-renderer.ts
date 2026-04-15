@@ -157,6 +157,45 @@ function renderBlock(b: LetterBlock): string {
       return `<table role="presentation" width="100%" style="border-collapse:collapse;margin:0 0 12px 0;">${rows}</table>
               <div style="font-size:13px;color:${FG};line-height:1.55;">${esc(b.note)}</div>`;
     }
+
+    case "trade_analysis": {
+      const verdictLabel =
+        b.verdict === "lopsided"
+          ? "LOPSIDED"
+          : b.verdict === "fair"
+            ? "FAIR"
+            : b.verdict === "wait_and_see"
+              ? "WAIT & SEE"
+              : null;
+      const verdictColor =
+        b.verdict === "lopsided"
+          ? ACCENT
+          : b.verdict === "fair"
+            ? FG
+            : MUTED;
+      const verdictPill = verdictLabel
+        ? `<span style="display:inline-block;padding:2px 8px;margin-bottom:6px;font-size:10px;letter-spacing:0.14em;border:1px solid ${verdictColor};color:${verdictColor};">${verdictLabel}</span>`
+        : "";
+      const columns = b.managers
+        .map((mgr) => {
+          const players = b.playersByManager[mgr] ?? [];
+          const value = b.recentValueByManager?.[mgr];
+          return `<td style="vertical-align:top;padding:8px;width:50%;">
+            <div style="font-family:'Playfair Display',Georgia,serif;font-size:14px;font-weight:700;color:${FG};">${esc(mgr)}</div>
+            ${value !== undefined ? `<div style="font-size:11px;color:${MUTED};margin-top:2px;">${fmt(value)} recent PPR acquired</div>` : ""}
+            <ul style="padding-left:18px;margin:6px 0 0;">${players.map((p) => `<li style="font-size:13px;color:${FG};margin-bottom:2px;">${esc(p)}</li>`).join("")}</ul>
+          </td>`;
+        })
+        .join("");
+      return block(
+        `${verdictPill}
+         <table role="presentation" width="100%" style="border-collapse:collapse;margin:0 0 8px;">
+           <tr>${columns}</tr>
+         </table>
+         <div style="font-size:14px;line-height:1.55;color:${FG};">${esc(b.narrative)}</div>`,
+        { accent: b.verdict === "lopsided" },
+      );
+    }
   }
 }
 
@@ -169,6 +208,7 @@ const SECTION_LABELS: Record<LetterBlock["type"], string | null> = {
   preview_matchup: "This week",
   nfl_watchlist: "NFL games to watch",
   playoff_race: "Playoff race",
+  trade_analysis: "Trades",
 };
 
 export function renderBlocksToHtml(blocks: LetterBlock[]): string {
@@ -250,6 +290,19 @@ export function renderBlocksToText(blocks: LetterBlock[]): string {
         }
         out.push(b.note);
         break;
+      case "trade_analysis": {
+        const v = b.verdict ? ` [${b.verdict.toUpperCase()}]` : "";
+        out.push(`Trade between ${b.managers.join(" ↔ ")}${v}`);
+        for (const mgr of b.managers) {
+          const players = (b.playersByManager[mgr] ?? []).join(", ");
+          const val = b.recentValueByManager?.[mgr];
+          out.push(
+            `  ${mgr} receives: ${players}${val !== undefined ? ` (${fmt(val)} recent PPR)` : ""}`,
+          );
+        }
+        out.push(b.narrative);
+        break;
+      }
     }
   }
   return out.join("\n\n");

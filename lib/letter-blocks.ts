@@ -74,6 +74,15 @@ export type PlayoffRaceBlock = {
   note: string;
 };
 
+export type TradeAnalysisBlock = {
+  type: "trade_analysis";
+  managers: string[];
+  playersByManager: Record<string, string[]>;
+  recentValueByManager?: Record<string, number>;
+  verdict?: "lopsided" | "fair" | "wait_and_see";
+  narrative: string;
+};
+
 export type IntroBlock = {
   type: "intro";
   body: string;
@@ -87,7 +96,8 @@ export type LetterBlock =
   | LoreBlock
   | PreviewMatchupBlock
   | NflWatchlistBlock
-  | PlayoffRaceBlock;
+  | PlayoffRaceBlock
+  | TradeAnalysisBlock;
 
 export function isLetterBlock(x: unknown): x is LetterBlock {
   if (!x || typeof x !== "object") return false;
@@ -102,6 +112,7 @@ export function isLetterBlock(x: unknown): x is LetterBlock {
     "preview_matchup",
     "nfl_watchlist",
     "playoff_race",
+    "trade_analysis",
   ].includes(t);
 }
 

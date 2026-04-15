@@ -154,34 +154,15 @@ export function BillingClient({
               ))}
             </ul>
             <div className="mt-5">
-              {currentPlan === p.id ? (
-                <Button variant="secondary" className="w-full" disabled>
-                  Current plan
-                </Button>
-              ) : p.id === "free" ? (
-                hasCustomer ? (
-                  <Button
-                    variant="ghost"
-                    className="w-full"
-                    onClick={openPortal}
-                  >
-                    Downgrade
-                  </Button>
-                ) : (
-                  <Button variant="ghost" className="w-full" disabled>
-                    —
-                  </Button>
-                )
-              ) : (
-                <Button
-                  className="w-full"
-                  variant={p.highlight ? "primary" : "secondary"}
-                  disabled={pending}
-                  onClick={() => upgrade(p.id as "starter" | "pro")}
-                >
-                  Upgrade →
-                </Button>
-              )}
+              <TierButton
+                currentPlan={currentPlan}
+                target={p.id}
+                hasCustomer={hasCustomer}
+                highlight={!!p.highlight}
+                pending={pending}
+                onUpgrade={() => upgrade(p.id as "starter" | "pro")}
+                onPortal={openPortal}
+              />
             </div>
           </div>
         ))}
@@ -189,5 +170,72 @@ export function BillingClient({
 
       {error && <p className="text-sm text-destructive">{error}</p>}
     </div>
+  );
+}
+
+// Direction of plan change — free=0, starter=1, pro=2.
+const PLAN_RANK: Record<PlanTier, number> = { free: 0, starter: 1, pro: 2 };
+
+function TierButton({
+  currentPlan,
+  target,
+  hasCustomer,
+  highlight,
+  pending,
+  onUpgrade,
+  onPortal,
+}: {
+  currentPlan: PlanTier;
+  target: PlanTier;
+  hasCustomer: boolean;
+  highlight: boolean;
+  pending: boolean;
+  onUpgrade: () => void;
+  onPortal: () => void;
+}) {
+  if (currentPlan === target) {
+    return (
+      <Button variant="secondary" className="w-full" disabled>
+        Current plan
+      </Button>
+    );
+  }
+
+  const isUpgrade = PLAN_RANK[target] > PLAN_RANK[currentPlan];
+  const isDowngrade = !isUpgrade;
+
+  // Downgrades (including to free) always go through the Stripe portal so
+  // Stripe handles prorations + cancellation flow.
+  if (isDowngrade) {
+    if (!hasCustomer) {
+      return (
+        <Button variant="ghost" className="w-full" disabled>
+          —
+        </Button>
+      );
+    }
+    return (
+      <Button
+        variant="ghost"
+        className="w-full"
+        onClick={onPortal}
+        disabled={pending}
+      >
+        Downgrade
+      </Button>
+    );
+  }
+
+  // Upgrade path — new subscription via checkout (or plan change via portal
+  // once they're already a customer).
+  return (
+    <Button
+      className="w-full"
+      variant={highlight ? "primary" : "secondary"}
+      disabled={pending}
+      onClick={hasCustomer ? onPortal : onUpgrade}
+    >
+      Upgrade →
+    </Button>
   );
 }

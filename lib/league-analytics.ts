@@ -209,14 +209,27 @@ export type RivalrySummary = {
   lastMeeting?: { winner: string; margin: number; week: number };
 };
 
+export type TradeSummary = {
+  rosterIds: number[];
+  managers: string[];
+  playersByManager: Record<string, string[]>;
+  /**
+   * Sum of recent (last-N weeks) PPR points for each manager's incoming
+   * haul. Optional — only populated when recent-stats data is available.
+   */
+  recentValueByManager?: Record<string, number>;
+  /**
+   * Coarse verdict: `lopsided` when one side has ≥2× the recent value of
+   * the other, `fair` when within 30%, else `wait_and_see`. Undefined
+   * without value data.
+   */
+  verdict?: "lopsided" | "fair" | "wait_and_see";
+};
+
 export type TransactionsSummary = {
   waivers: Array<{ manager: string; player: string; bid?: number }>;
   drops: Array<{ manager: string; player: string }>;
-  trades: Array<{
-    rosterIds: number[];
-    managers: string[];
-    playersByManager: Record<string, string[]>;
-  }>;
+  trades: TradeSummary[];
   topFaabSpend: { manager: string; amount: number } | null;
 };
 
@@ -579,11 +592,61 @@ export function computeRivalries(
     );
 }
 
+/**
+ * Per-manager total value for a trade. Supports two valuation signals:
+ *   - `recentStatsByWeek` → sum of last-N PPR per manager's haul (good for
+ *     redraft, which lives on current-season production)
+ *   - `marketValuesByPlayer` → pre-computed dynasty/keeper market values
+ *     (e.g., from FantasyCalc), keyed by sleeper player_id, 0-100 scale
+ * Market values take precedence when both are supplied.
+ */
+function valueTrade(
+  adds: Record<string, number>,
+  managerByRoster: Map<number, string>,
+  opts: {
+    recentStatsByWeek?: Array<Record<string, { pts_ppr?: number }>>;
+    marketValuesByPlayer?: Record<string, number>;
+  },
+): {
+  recentValueByManager: Record<string, number>;
+  verdict: "lopsided" | "fair" | "wait_and_see";
+} | null {
+  const useMarket =
+    !!opts.marketValuesByPlayer &&
+    Object.keys(opts.marketValuesByPlayer).length > 0;
+  const recent = opts.recentStatsByWeek ?? [];
+  if (!useMarket && recent.length === 0) return null;
+
+  const totals: Record<string, number> = {};
+  for (const [pid, rid] of Object.entries(adds)) {
+    const mgr = managerByRoster.get(rid);
+    if (!mgr) continue;
+    let contribution = 0;
+    if (useMarket) {
+      contribution = opts.marketValuesByPlayer?.[pid] ?? 0;
+    } else {
+      for (const week of recent) contribution += week[pid]?.pts_ppr ?? 0;
+    }
+    totals[mgr] = (totals[mgr] ?? 0) + contribution;
+  }
+  const values = Object.values(totals);
+  if (values.length < 2) return null;
+  const max = Math.max(...values);
+  const min = Math.min(...values);
+  if (max === 0) return { recentValueByManager: totals, verdict: "wait_and_see" };
+  const ratio = max / Math.max(min, 0.1);
+  const verdict: "lopsided" | "fair" | "wait_and_see" =
+    ratio >= 2 ? "lopsided" : ratio <= 1.3 ? "fair" : "wait_and_see";
+  return { recentValueByManager: totals, verdict };
+}
+
 export function summarizeTransactions(
   txns: SleeperTransaction[],
   rosters: SleeperRoster[],
   users: SleeperLeagueUser[],
   players: Record<string, SleeperPlayer>,
+  recentStatsByWeek: Array<Record<string, { pts_ppr?: number }>> = [],
+  marketValuesByPlayer?: Record<string, number>,
 ): TransactionsSummary {
   const managerByRoster = new Map<number, string>();
   const byOwner = new Map(users.map((u) => [u.user_id, u]));
@@ -593,7 +656,7 @@ export function summarizeTransactions(
 
   const waivers: TransactionsSummary["waivers"] = [];
   const drops: TransactionsSummary["drops"] = [];
-  const trades: TransactionsSummary["trades"] = [];
+  const trades: TradeSummary[] = [];
 
   const playerName = (pid: string) => {
     const p = players[pid];
@@ -612,10 +675,15 @@ export function summarizeTransactions(
         const mgr = managerByRoster.get(rid);
         if (mgr) byManager[mgr].push(playerName(pid));
       }
+      const valued = valueTrade(t.adds ?? {}, managerByRoster, {
+        recentStatsByWeek,
+        marketValuesByPlayer,
+      });
       trades.push({
         rosterIds: t.roster_ids ?? [],
         managers: Object.keys(byManager),
         playersByManager: byManager,
+        ...(valued ?? {}),
       });
     } else {
       // waiver or free agent
